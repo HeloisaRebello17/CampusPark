@@ -145,6 +145,95 @@ class AcessoService:
         return config
 
     @staticmethod
+    def consultar_placa(placa: str):
+        """Usado pela tela de entrada manual: diz se a placa é de um veículo cadastrado.
+        Retorna (placa_normalizada, veiculo_ou_None)."""
+        placa = normalizar_placa(placa)
+        if not PLACA_REGEX.match(placa):
+            raise AcessoNegado("Placa inválida. Use o formato ABC1234 ou ABC1D23.")
+        return placa, Veiculo.objects.select_related("aluno").filter(placa=placa).first()
+
+    @staticmethod
+    def entrada_manual(operador, placa: str, motivo: str, tipo: str = "",
+                       nome: str = "", documento: str = ""):
+        """Entrada liberada pelo operador quando a TAG/rosto não funcionam ou o veículo não tem
+        cadastro (visitante). Cria o RegistroAcesso (conta vaga, aparece no histórico) e abre a cancela.
+
+        - Veículo cadastrado: entra mesmo bloqueado/aluno inativo, mas o motivo registra isso.
+        - Visitante: exige tipo do veículo, nome e documento do motorista.
+        - Em ambos os casos valem a lotação (sem vaga, não entra) e RN05 (já dentro, não entra).
+        Retorna (registro, aviso) — aviso é preenchido quando o veículo estava bloqueado."""
+        if operador is None:
+            raise AcessoNegado("A liberação manual exige um operador autenticado.")
+        motivo = _validar_motivo(motivo)
+        placa, veiculo = AcessoService.consultar_placa(placa)
+
+        if RegistroAcesso.objects.filter(RegistroAcesso.q_placa(placa), status=StatusAcesso.DENTRO).exists():
+            raise AcessoNegado("Este veículo já possui uma entrada em aberto.")
+
+        aviso = ""
+        dados = {"operador": operador, "liberacao_manual": True}
+        if veiculo is not None:
+            if not veiculo.autorizado or not veiculo.aluno.ativo:
+                aviso = "Atenção: o veículo está bloqueado ou o aluno está inativo. A liberação foi registrada."
+                motivo = f"{motivo} [liberado com cadastro bloqueado/inativo]"[:255]
+            tipo = veiculo.tipo
+            dados["veiculo"] = veiculo
+        else:
+            nome = (nome or "").strip()
+            documento = re.sub(r"[^A-Za-z0-9]", "", documento or "").upper()
+            if tipo not in TipoVeiculo.values:
+                raise AcessoNegado("Selecione o tipo do veículo do visitante.")
+            if not nome:
+                raise AcessoNegado("Informe o nome do motorista visitante.")
+            if len(nome) > 200:
+                raise AcessoNegado("O nome deve ter no máximo 200 caracteres.")
+            if not 5 <= len(documento) <= 20:
+                raise AcessoNegado("Informe o CPF ou RG do motorista visitante.")
+            dados.update(
+                placa_visitante=placa, tipo_visitante=tipo,
+                nome_visitante=nome, documento_visitante=documento,
+            )
+
+        _garantir_vaga(tipo)
+
+        with transaction.atomic():
+            registro = RegistroAcesso.objects.create(motivo=motivo, **dados)
+            AcessoService._abrir_cancela(
+                TipoAbertura.MANUAL, SentidoAbertura.ENTRADA, motivo=motivo,
+                veiculo=veiculo, registro=registro, operador=operador, placa_informada=placa,
+                mensagem_console=f"Entrada manual de {placa} por {operador.nome_completo}: {motivo}",
+            )
+        return registro, aviso
+
+    @staticmethod
+    def saida_manual(operador, registro_id, motivo: str = "") -> RegistroAcesso:
+        """Saída registrada pelo operador (visitante, ou TAG que não leu na saída)."""
+        if operador is None:
+            raise AcessoNegado("A liberação manual exige um operador autenticado.")
+        motivo = (motivo or "").strip() or "Saída registrada manualmente."
+        if len(motivo) > 255:
+            raise AcessoNegado("O motivo deve ter no máximo 255 caracteres.")
+
+        with transaction.atomic():
+            registro = (
+                RegistroAcesso.objects.select_for_update()
+                .filter(pk=registro_id, status=StatusAcesso.DENTRO).first()
+            )
+            if registro is None:
+                raise AcessoNegado("Não há entrada em aberto para este registro.")
+            registro.data_saida = timezone.now()
+            registro.status = StatusAcesso.FINALIZADO
+            registro.save(update_fields=["data_saida", "status"])
+            AcessoService._abrir_cancela(
+                TipoAbertura.MANUAL, SentidoAbertura.SAIDA, motivo=motivo,
+                veiculo=registro.veiculo, registro=registro, operador=operador,
+                placa_informada=registro.placa_exibicao,
+                mensagem_console=f"Saída manual de {registro.placa_exibicao} por {operador.nome_completo}: {motivo}",
+            )
+        return registro
+
+    @staticmethod
     def liberar_manual(operador, sentido: str, motivo: str, placa: str = "") -> AberturaCancela:
         """Abertura avulsa da cancela (ex.: emergência). Só abre e registra (quem, quando, motivo);
         não cria nem finaliza RegistroAcesso — para isso use entrada_manual/saida_manual."""

@@ -2,6 +2,7 @@ from apps.campuspark_usuario.models import Aluno
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.shortcuts import redirect, render
+from django.urls import reverse
 from django.utils.decorators import method_decorator
 from django.utils import timezone
 from django.views import View
@@ -10,6 +11,7 @@ from rest_framework.response import Response
 from rest_framework import status
 
 from apps.campuspark_veiculo.models import TipoVeiculo
+from core.exportacao import ExportacaoBloqueada, ip_do_request, registrar_exportacao
 from core.permissions import (
     operador_login_required, administrador_required, OperadorAutenticado, DispositivoAutorizado,
 )
@@ -93,6 +95,18 @@ class ExportarHistoricoView(View):
     """Exporta em CSV o histórico com os mesmos filtros da tela."""
 
     def get(self, request):
+        try:
+            registrar_exportacao(
+                "operador", request.operador.pk, ip_do_request(request),
+                f"historico ?{request.GET.urlencode()}",
+            )
+        except ExportacaoBloqueada as e:
+            messages.warning(request, e.como_html())
+            destino = reverse("historico-acessos")
+            if request.GET:
+                destino += f"?{request.GET.urlencode()}"
+            return redirect(destino)
+
         registros, _, _ = _historico_filtrado(request)
         nome = f"historico_acessos_{timezone.localtime():%Y%m%d_%H%M}.csv"
         return resposta_csv(registros, nome, COLUNAS_OPERADOR)
@@ -143,6 +157,8 @@ class CancelaView(View):
             "secao": "cancela",
             "aberturas": aberturas,
             "config": ConfiguracaoEstacionamento.obter(),
+            "dentro": dentro,
+            "tipos_veiculo": TipoVeiculo.choices,
         }
         context.update(extra)
         return context
@@ -171,6 +187,53 @@ class CancelaView(View):
         ativo = request.POST.get("ativo") == "1"
         AcessoService.definir_face_saida(request.operador, ativo)
         extra = {"sucesso_face_saida": "Saída pela face ativada." if ativo else "Saída pela face desativada."}
+        return render(request, self.template_name, self._contexto(request, **extra))
+
+    @staticmethod
+    def _consultar(placa):
+        """Passo 1 da entrada manual: a placa é de um veículo cadastrado ou de um visitante?"""
+        try:
+            placa, veiculo = AcessoService.consultar_placa(placa)
+        except AcessoNegado as e:
+            return {"erro": str(e), "placa": placa}
+        bloqueado = veiculo is not None and (not veiculo.autorizado or not veiculo.aluno.ativo)
+        return {"placa": placa, "veiculo": veiculo, "bloqueado": bloqueado}
+
+    def _entrada_manual(self, request):
+        placa = request.POST.get("placa", "")
+        try:
+            registro, aviso = AcessoService.entrada_manual(
+                request.operador, placa,
+                motivo=request.POST.get("motivo", ""),
+                tipo=request.POST.get("tipo", ""),
+                nome=request.POST.get("nome", ""),
+                documento=request.POST.get("documento", ""),
+            )
+        except AcessoNegado as e:
+            extra = {
+                "consulta": self._consultar(placa),
+                "erro_entrada_manual": str(e),
+                "valores_manual": request.POST,
+            }
+            return render(request, self.template_name, self._contexto(request, **extra), status=400)
+
+        quem = "Visitante" if registro.eh_visitante else "Aluno"
+        extra = {
+            "sucesso_entrada_manual": f"Entrada de {registro.placa_exibicao} registrada ({quem}: "
+                                      f"{registro.nome_exibicao}). A cancela foi aberta.",
+            "aviso_entrada_manual": aviso,
+        }
+        return render(request, self.template_name, self._contexto(request, **extra))
+
+    def _saida_manual(self, request):
+        try:
+            registro = AcessoService.saida_manual(
+                request.operador, request.POST.get("registro_id"), request.POST.get("motivo_saida", ""),
+            )
+        except (AcessoNegado, ValueError) as e:
+            extra = {"erro_saida_manual": str(e) if isinstance(e, AcessoNegado) else "Registro inválido."}
+            return render(request, self.template_name, self._contexto(request, **extra), status=400)
+        extra = {"sucesso_saida_manual": f"Saída de {registro.placa_exibicao} registrada. A cancela foi aberta."}
         return render(request, self.template_name, self._contexto(request, **extra))
 
     def _simular(self, request):
