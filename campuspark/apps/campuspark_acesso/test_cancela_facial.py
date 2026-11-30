@@ -300,3 +300,32 @@ class CancelaStatusApiTest(Base):
         resp = self.client.get(reverse("cancela-status"))
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json()["modo"], "simulado")
+
+class SaidaPelaFaceComCancelaTest(Base):
+    """Módulo "saída pela face" (main) junto com o reconhecimento facial e a cancela (ADR-007)."""
+
+    def setUp(self):
+        super().setUp()
+        ConfiguracaoEstacionamento.objects.filter(pk=1).update(exigir_face_saida=True)
+        AcessoService.validar_entrada("TAGF")
+
+    def test_saida_so_com_tag_e_negada(self):
+        self.logar()
+        resp = self.client.post(reverse("acesso-saida"), {"tag_rfid": "TAGF"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("reconhecimento facial", resp.json()["erro"])
+        self.assertEqual(RegistroAcesso.objects.get().status, StatusAcesso.DENTRO)
+
+    @mock.patch("apps.campuspark_acesso.views.BiometriaService.reconhecer")
+    def test_saida_pela_camera_atende_o_modulo(self, reconhecer):
+        self.logar()
+        reconhecer.return_value = (self.aluno, 0.8)
+        resp = self.client.post(reverse("acesso-facial"),
+                                {"imagem": _imagem(), "tag_rfid": "TAGF", "sentido": "SAIDA"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(RegistroAcesso.objects.get().status, StatusAcesso.FINALIZADO)
+
+    def test_cancela_offline_na_saida_com_rosto_nao_grava(self):
+        with _cancela_quebrada(), self.assertRaises(CancelaFalhou):
+            AcessoService.registrar_saida("TAGF", aluno_reconhecido=self.aluno)
+        self.assertEqual(RegistroAcesso.objects.get().status, StatusAcesso.DENTRO)
