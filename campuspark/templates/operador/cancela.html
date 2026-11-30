@@ -4,11 +4,70 @@
 
 {% block painel_conteudo %}
 <h1 class="painel-titulo">Controle da Cancela<span class="painel-titulo-linha"></span></h1>
-<p class="painel-subtitulo">Liberação automática (simulação), entrada e saída manual</p>
+<p class="painel-subtitulo">Liberação automática pelo rosto, entrada e saída manual</p>
+
+<section class="painel cancela-fisica" data-cancela-status data-url-status="{% url 'cancela-status' %}">
+    <h2>Cancela física (ESP32)</h2>
+    <p>
+        Modo: <strong>{% if cancela_modo == "mqtt" %}ESP32 via MQTT{% else %}simulado (sem hardware){% endif %}</strong>
+        · Situação: <span class="cancela-indicador" data-cancela-indicador>verificando...</span>
+    </p>
+    <p class="cancela-detalhe" data-cancela-detalhe></p>
+    <form method="post" class="form-vagas">
+        {% csrf_token %}
+        <input type="hidden" name="acao" value="fechar">
+        <div>
+            <label for="sentido_fechar">Sentido</label>
+            <select id="sentido_fechar" name="sentido">
+                <option value="ENTRADA">Entrada</option>
+                <option value="SAIDA">Saída</option>
+            </select>
+        </div>
+        <button type="submit">Fechar cancela agora</button>
+    </form>
+    <p class="cancela-dica">A cancela fecha sozinha alguns segundos depois de abrir. Use o botão só para fechar antes.</p>
+    {% if sucesso_fechar %}<p class="aviso aviso--sucesso">{{ sucesso_fechar }}</p>{% endif %}
+    {% if erro_fechar %}<p class="aviso aviso--erro">{{ erro_fechar }}</p>{% endif %}
+</section>
+
+<section class="painel" data-facial-auto
+         data-url-reconhecer="{% url 'biometria-reconhecer' %}"
+         data-url-acesso="{% url 'acesso-facial' %}">
+    {% csrf_token %}
+    <h2>Liberação automática por reconhecimento facial</h2>
+    <p>
+        Liga a câmera e reconhece o motorista continuamente. Quando o mesmo aluno é reconhecido em
+        3 quadros seguidos, o sistema valida o acesso e abre a cancela.
+        {% if facial_sem_tag %}A TAG é opcional: sem ela, é usado o único veículo autorizado do aluno.
+        {% else %}<strong>A TAG RFID é obrigatória</strong> (TAG + rosto, RN07).{% endif %}
+    </p>
+    <div class="form-vagas">
+        <div>
+            <label for="sentido_facial">Sentido</label>
+            <select id="sentido_facial" data-facial-sentido>
+                <option value="ENTRADA">Entrada</option>
+                <option value="SAIDA">Saída</option>
+            </select>
+        </div>
+        <div>
+            <label for="tag_facial">TAG RFID {% if facial_sem_tag %}(opcional){% else %}(obrigatória){% endif %}</label>
+            <input type="text" id="tag_facial" maxlength="30" data-facial-tag>
+        </div>
+        <button type="button" data-facial-iniciar>Ligar câmera</button>
+        <button type="button" data-facial-parar hidden>Parar</button>
+    </div>
+    <div class="facial-palco">
+        <video data-facial-video autoplay playsinline muted hidden></video>
+        <div class="facial-placeholder" data-facial-placeholder>Câmera desligada</div>
+    </div>
+    <p class="facial-status" data-facial-status>Abra esta tela por http://localhost:8000 para liberar a câmera.</p>
+    <div data-facial-resultado hidden></div>
+    <ul class="facial-log" data-facial-log></ul>
+</section>
 
 <section class="painel">
-    <h2>Liberação automática (simulação)</h2>
-    <p>Simula a leitura da TAG RFID e do rosto do aluno. Se tudo estiver válido, a cancela abre e o acesso é registrado.</p>
+    <h2>Liberação automática (simulação por matrícula)</h2>
+    <p>Simula a leitura da TAG RFID e do rosto do aluno digitando a matrícula, sem câmera. Se tudo estiver válido, a cancela abre e o acesso é registrado.</p>
     <form method="post" class="form-vagas">
         {% csrf_token %}
         <input type="hidden" name="acao" value="simular">
@@ -223,4 +282,9 @@
         </tbody>
     </table>
 </section>
+{% endblock %}
+
+{% block extra_js %}
+{% load static %}
+<script src="{% static 'js/cancela.js' %}?v=1"></script>
 {% endblock %}

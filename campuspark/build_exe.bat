@@ -29,6 +29,7 @@ echo [3/4] Gerando o executavel (pode levar alguns minutos)...
   --collect-submodules integrations --collect-submodules rest_framework ^
   --hidden-import django.db.backends.postgresql ^
   --hidden-import psycopg --hidden-import psycopg_binary ^
+  --hidden-import paho.mqtt.client ^
   --add-data "%~dp0resources\models;resources\models" ^
   "%~dp0reconhecimento_app.py"
 if errorlevel 1 goto erro

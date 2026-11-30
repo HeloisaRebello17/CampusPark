@@ -223,3 +223,23 @@ LOGGING = {
 if _TESTANDO:
     del LOGGING["handlers"]["arquivo"]
     LOGGING["loggers"]["campuspark"]["handlers"] = ["console"]
+
+# --- Cancela fisica (ESP32 via MQTT) — ADR-007 ---
+# CANCELA_MODO=simulado (padrao, so console) | mqtt (ESP32 por broker MQTT na nuvem).
+CANCELA_MODO = os.getenv("CANCELA_MODO", "simulado")
+CANCELA_TIMEOUT = float(os.getenv("CANCELA_TIMEOUT", "5"))  # segundos esperando a confirmacao do ESP
+MQTT_HOST = os.getenv("MQTT_HOST", "")
+MQTT_PORT = int(os.getenv("MQTT_PORT", "8883"))
+MQTT_USUARIO = os.getenv("MQTT_USUARIO", "")
+MQTT_SENHA = os.getenv("MQTT_SENHA", "")
+MQTT_TLS = os.getenv("MQTT_TLS", "True") == "True"
+MQTT_TOPICO_BASE = os.getenv("MQTT_TOPICO_BASE", "campuspark/cancela")
+
+# Entrada/saida so com o rosto, sem TAG RFID. Desligado = mantem a RN07 (TAG + identidade).
+# Ligado: o rosto identifica o aluno e o sistema usa o unico veiculo autorizado dele.
+ACESSO_FACIAL_SEM_TAG = os.getenv("ACESSO_FACIAL_SEM_TAG", "False") == "True"
+
+# Os testes nunca falam com hardware de verdade, mesmo com o .env apontando para o broker.
+if _TESTANDO:
+    CANCELA_MODO = "simulado"
+    ACESSO_FACIAL_SEM_TAG = False

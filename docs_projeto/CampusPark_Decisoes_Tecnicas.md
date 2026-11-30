@@ -145,3 +145,58 @@ o `AcessoService` (que já referenciava `tag_rfid`/`autorizado`) funcionava de f
   que login de operador e dashboard básico de vagas **deixaram de estar fora de escopo** a partir
   desta decisão; "dashboard avançado" (gráficos, relatórios) e integração real com sensores de vaga
   continuam fora do MVP.
+
+---
+
+## ADR-007 — Protótipo da cancela física: ESP32 acionado por MQTT na nuvem
+
+**Contexto:** O ADR-004 isolou o hardware em `integrations/`, com a cancela simulada por `print`.
+O próximo passo é um protótipo físico (ESP32 + servo) que abra e feche a cancela de forma manual
+(operador) e automática (reconhecimento facial). Requisito do time: o servidor e o ESP32 **não
+podem depender de estar na mesma rede**.
+
+**Decisão:**
+- O servidor e o ESP32 conversam por um **broker MQTT na nuvem** (HiveMQ Cloud, plano gratuito,
+  TLS na porta 8883). Os dois só fazem conexões de saída, então funcionam em redes diferentes e
+  o Django continua podendo rodar em `localhost`.
+- `integrations/cancela.Cancela` ganhou dois modos (`CANCELA_MODO`): `simulado` (padrão, usado
+  nos testes e no CI) e `mqtt`. No modo `mqtt`, cada comando tem um `id` e só é considerado
+  executado quando o ESP publica o `ack` com o mesmo `id` dentro de `CANCELA_TIMEOUT` segundos.
+  Sem confirmação, levanta `CancelaIndisponivel`. O `AcessoService` a converte em `CancelaFalhou`
+  (subclasse de `AcessoNegado`) dentro do `transaction.atomic()`, e o acesso **não é gravado**.
+  A API responde 503.
+- O **fechamento automático** fica no ESP (timer, fail-safe). Com o sensor HC-SR04 opcional, a
+  cancela não fecha enquanto há obstáculo. O servidor também pode fechar manualmente; o fechamento
+  vai para o log e não cria registro em `AberturaCancela`.
+- O ESP publica `status` retido e configura um *Last Will* `{"online": false}`. Assim a tela mostra
+  online/offline sem polling no ESP.
+- **Reconhecimento facial automático** na tela da cancela (navegador): o cliente consulta
+  `/api/biometria/reconhecer/` (sem efeito colateral) e, com o mesmo aluno em 3 quadros seguidos,
+  envia o quadro para `/api/acesso/facial/`. Esse endpoint **reconhece de novo no servidor**
+  (nunca confia em `aluno_id` vindo do cliente) e chama `AcessoService.entrada_por_rosto` ou
+  `saida_por_rosto`.
+- **RN07 preservada por padrão:** o acesso automático exige TAG + rosto. Liberar só pelo rosto é
+  opcional (`ACESSO_FACIAL_SEM_TAG=True`): usa o único veículo autorizado do aluno e pede a TAG
+  se houver mais de um.
+
+**Alternativas consideradas:**
+- ESP como servidor HTTP chamado pelo Django: simples, mas exige a mesma rede (ou abrir porta no
+  roteador, expondo o ESP sem TLS).
+- ESP consultando o Django (polling HTTP): exige o Django público (deploy ou túnel), uma fila de
+  comandos no banco e torna a abertura assíncrona, sem a confirmação na hora.
+- WebSocket (Django Channels): exige servidor público, ASGI e Redis. Pesado demais para o protótipo.
+
+**Consequências:**
+- Nova dependência `paho-mqtt` e um serviço externo (o broker, sem SLA no plano gratuito).
+- O Django abre uma conexão MQTT por comando (handshake TLS de algumas centenas de ms). Isso foi
+  escolhido pela simplicidade e porque evita threads com o autoreload do `runserver`. Se a latência
+  incomodar, a troca é por um cliente persistente.
+- Caso de borda aceito no protótipo: se o ESP abre e o `ack` se perde, a cancela abriu mas o
+  acesso sofre rollback (o operador regulariza pela entrada manual).
+- Credenciais do broker ficam no `.env` (servidor) e no `config.h` (ESP), ambos fora do Git, com
+  uma credencial separada para cada lado.
+- Junto com a mudança foram corrigidos: (1) `validar_entrada`/`registrar_saida` com `tag_rfid`
+  ausente, que viravam `IS NULL` no SQL e podiam liberar um veículo sem TAG ou finalizar o registro
+  de um visitante; (2) a checagem de "já está dentro" passou para dentro da transação, com
+  `select_for_update` no veículo.
+- Montagem e roteiro de testes: `hardware/README.md`.

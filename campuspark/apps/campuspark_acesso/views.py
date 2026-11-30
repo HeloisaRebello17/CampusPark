@@ -1,4 +1,5 @@
 from apps.campuspark_usuario.models import Aluno
+from django.conf import settings
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.shortcuts import redirect, render
@@ -10,14 +11,17 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 
+from apps.campuspark_biometria.services import BiometriaService, RostoNaoDetectado
 from apps.campuspark_veiculo.models import TipoVeiculo
 from core.exportacao import ExportacaoBloqueada, ip_do_request, registrar_exportacao
 from core.permissions import (
     operador_login_required, administrador_required, OperadorAutenticado, DispositivoAutorizado,
 )
 from .historico import COLUNAS_OPERADOR, filtrar_registros, formatar_permanencia, resposta_csv
-from .services import AcessoService, AcessoNegado, anunciar_rosto, anunciar_acesso, vagas_ocupadas
-from .serializers import RegistroAcessoSerializer
+from .services import (
+    AcessoService, AcessoNegado, CancelaFalhou, anunciar_rosto, anunciar_acesso, vagas_ocupadas,
+)
+from .serializers import AcessoFacialSerializer, RegistroAcessoSerializer
 from .models import (
     RegistroAcesso, StatusAcesso, ConfiguracaoEstacionamento,
     AberturaCancela, SentidoAbertura,
@@ -158,6 +162,8 @@ class CancelaView(View):
             "aberturas": aberturas,
             "dentro": dentro,
             "tipos_veiculo": TipoVeiculo.choices,
+            "cancela_modo": settings.CANCELA_MODO,
+            "facial_sem_tag": settings.ACESSO_FACIAL_SEM_TAG,
         }
         context.update(extra)
         return context
@@ -178,6 +184,8 @@ class CancelaView(View):
             return self._saida_manual(request)
         if acao == "manual":
             return self._manual(request)
+        if acao == "fechar":
+            return self._fechar(request)
         return render(request, self.template_name, self._contexto(request))
 
     @staticmethod
@@ -265,6 +273,15 @@ class CancelaView(View):
         }
         return render(request, self.template_name, self._contexto(request, **extra))
 
+    def _fechar(self, request):
+        try:
+            AcessoService.fechar_cancela(request.operador, request.POST.get("sentido", ""))
+        except AcessoNegado as e:
+            extra = {"erro_fechar": str(e)}
+        else:
+            extra = {"sucesso_fechar": "Comando de fechamento confirmado pela cancela."}
+        return render(request, self.template_name, self._contexto(request, **extra))
+
     def _manual(self, request):
         try:
             AcessoService.liberar_manual(
@@ -298,6 +315,8 @@ class EntradaView(APIView):
 
         try:
             registro = AcessoService.validar_entrada(tag, aluno_reconhecido=aluno_reconhecido)
+        except CancelaFalhou as e:
+            return Response({"erro": str(e)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         except AcessoNegado as e:
             return Response({"erro": str(e)}, status=status.HTTP_403_FORBIDDEN)
         return Response(RegistroAcessoSerializer(registro).data, status=201)
@@ -310,6 +329,72 @@ class SaidaView(APIView):
         tag = request.data.get("tag_rfid")
         try:
             registro = AcessoService.registrar_saida(tag)
+        except CancelaFalhou as e:
+            return Response({"erro": str(e)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         except AcessoNegado as e:
             return Response({"erro": str(e)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(RegistroAcessoSerializer(registro).data, status=200)
+
+
+class AcessoFacialView(APIView):
+    """Liberação automática pelo rosto (tela da cancela ou câmera da portaria).
+
+    Recebe 1 frame, reconhece o rosto AQUI no servidor e, se reconhecido, tenta a entrada/saída.
+    O aluno vem sempre do reconhecimento feito no servidor — nunca de um id enviado pelo cliente.
+
+    Respostas: 200 {reconhecido: false} quando não há rosto conhecido (não é erro);
+    201 entrada / 200 saída autorizadas; 403 acesso negado (regra de negócio);
+    503 a cancela não confirmou (nada gravado); 422 imagem inválida."""
+
+    permission_classes = [OperadorAutenticado | DispositivoAutorizado]
+
+    def post(self, request):
+        serializer = AcessoFacialSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        dados = serializer.validated_data
+
+        try:
+            aluno, score = BiometriaService.reconhecer(dados["imagem"])
+        except RostoNaoDetectado as e:
+            return Response({"erro": str(e)}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+
+        if aluno is None:
+            return Response({"reconhecido": False, "score": round(score, 4)}, status=status.HTTP_200_OK)
+
+        resposta = {
+            "reconhecido": True,
+            "aluno_id": aluno.id,
+            "nome": aluno.nome_completo,
+            "matricula": aluno.matricula,
+            "score": round(score, 4),
+            "sentido": dados["sentido"],
+        }
+        entrada = dados["sentido"] == SentidoAbertura.ENTRADA
+        try:
+            if entrada:
+                registro = AcessoService.entrada_por_rosto(aluno, dados["tag_rfid"])
+            else:
+                registro = AcessoService.saida_por_rosto(aluno, dados["tag_rfid"])
+        except CancelaFalhou as e:
+            return Response({**resposta, "autorizado": False, "erro": str(e)},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        except AcessoNegado as e:
+            return Response({**resposta, "autorizado": False, "erro": str(e)},
+                            status=status.HTTP_403_FORBIDDEN)
+
+        anunciar_acesso(registro, dados["sentido"])
+        resposta.update(
+            autorizado=True,
+            placa=registro.veiculo.placa,
+            registro=RegistroAcessoSerializer(registro).data,
+        )
+        return Response(resposta, status=status.HTTP_201_CREATED if entrada else status.HTTP_200_OK)
+
+
+class CancelaStatusView(APIView):
+    """Status da cancela física para a tela do operador (online/offline, aberta/fechada)."""
+
+    permission_classes = [OperadorAutenticado]
+
+    def get(self, request):
+        return Response(AcessoService.status_cancela())

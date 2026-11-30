@@ -176,6 +176,15 @@ Para confirmar que ele acessa o banco, os modelos e a webcam:
 
 ---
 
+## 7.1 Cancela física com ESP32 (opcional)
+
+Sem configurar nada, a cancela é **simulada** (aparece só no log). Para usar o protótipo com o
+ESP32, que funciona mesmo com o ESP e o computador em redes diferentes, siga
+**[hardware/README.md](hardware/README.md)**: material, ligações, broker MQTT gratuito, gravação do
+firmware, `.env` e roteiro de testes.
+
+---
+
 ## 8. Problemas comuns
 
 | Sintoma | Solução |

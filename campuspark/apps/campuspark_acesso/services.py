@@ -1,17 +1,28 @@
+import logging
 import re
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from apps.campuspark_veiculo.models import Veiculo, TipoVeiculo
 from apps.campuspark_veiculo.validators import PLACA_REGEX
-from integrations.cancela import Cancela
+from integrations.cancela import Cancela, CancelaIndisponivel
 from .models import (
     RegistroAcesso, StatusAcesso, ConfiguracaoEstacionamento,
     AberturaCancela, TipoAbertura, SentidoAbertura,
 )
 
+logger = logging.getLogger("campuspark.acesso")
+
+
 class AcessoNegado(Exception):
     pass
+
+
+class CancelaFalhou(AcessoNegado):
+    """A cancela física não confirmou o comando (ESP32 desligado, sem internet, broker fora...).
+    Herda de AcessoNegado para as telas que já tratam AcessoNegado mostrarem a mensagem;
+    a API responde 503. Quando acontece numa abertura, nada do acesso fica gravado."""
 
 
 def _formatar_data(dt) -> str:
@@ -73,11 +84,66 @@ class AcessoService:
             tipo=tipo, sentido=sentido, veiculo=veiculo, registro=registro,
             operador=operador, placa_informada=placa_informada, motivo=motivo,
         )
-        Cancela().abrir(motivo=mensagem_console or motivo)
+        try:
+            Cancela().abrir(motivo=mensagem_console or motivo, sentido=sentido)
+        except CancelaIndisponivel as e:
+            logger.warning("Cancela não abriu (%s/%s): %s", tipo, sentido, e)
+            raise CancelaFalhou(f"Não foi possível abrir a cancela. {e} Nada foi registrado.") from e
         return abertura
 
     @staticmethod
+    def _tag_informada(tag_rfid) -> str:
+        """TAG vazia/ausente nunca é aceita: sem isso, filtrar por tag_rfid=None vira 'IS NULL' no SQL
+        e casaria com veículos sem TAG (ou, na saída, com registros de visitantes)."""
+        tag = "" if tag_rfid is None else str(tag_rfid).strip()
+        if not tag:
+            raise AcessoNegado("Informe a TAG RFID do veículo.")
+        return tag
+
+    @staticmethod
+    def _entrar(veiculo, operador=None, origem: str = "") -> RegistroAcesso:
+        """Cria a entrada e abre a cancela. Quem chama já validou veículo/aluno autorizados."""
+        with transaction.atomic():
+            # Trava a linha do veículo: duas leituras simultâneas (TAG ou rosto repetido) não geram
+            # duas entradas para o mesmo veículo (RN05).
+            Veiculo.objects.select_for_update().filter(pk=veiculo.pk).first()
+            if RegistroAcesso.objects.filter(veiculo=veiculo, status=StatusAcesso.DENTRO).exists():
+                raise AcessoNegado("Este veículo já possui uma entrada em aberto.")
+            _garantir_vaga(veiculo.tipo)
+
+            registro = RegistroAcesso.objects.create(veiculo=veiculo, operador=operador)
+            AcessoService._abrir_cancela(
+                TipoAbertura.AUTOMATICA, SentidoAbertura.ENTRADA,
+                motivo=f"Entrada liberada para {veiculo.placa}{origem}.",
+                veiculo=veiculo, registro=registro, operador=operador,
+            )
+        return registro
+
+    @staticmethod
+    def _sair(registro_id, origem: str = "", aluno_reconhecido=None) -> RegistroAcesso:
+        """Finaliza a entrada em aberto e abre a cancela de saída."""
+        with transaction.atomic():
+            registro = (
+                RegistroAcesso.objects.select_for_update()
+                .filter(pk=registro_id, status=StatusAcesso.DENTRO).first()
+            )
+            if registro is None:
+                raise AcessoNegado("Não há entrada em aberto para este veículo.")
+            if aluno_reconhecido is not None and registro.veiculo.aluno_id != aluno_reconhecido.id:
+                raise AcessoNegado("O rosto reconhecido não corresponde ao aluno vinculado a esta TAG.")
+            registro.data_saida = timezone.now()
+            registro.status = StatusAcesso.FINALIZADO
+            registro.save(update_fields=["data_saida", "status"])
+            AcessoService._abrir_cancela(
+                TipoAbertura.AUTOMATICA, SentidoAbertura.SAIDA,
+                motivo=f"Saída liberada para {registro.veiculo.placa}{origem}.",
+                veiculo=registro.veiculo, registro=registro,
+            )
+        return registro
+
+    @staticmethod
     def validar_entrada(tag_rfid: str, aluno_reconhecido=None, operador=None) -> RegistroAcesso:
+        tag_rfid = AcessoService._tag_informada(tag_rfid)
         try:
             veiculo = Veiculo.objects.select_related("aluno").get(tag_rfid=tag_rfid)
         except Veiculo.DoesNotExist:
@@ -89,42 +155,98 @@ class AcessoService:
         if aluno_reconhecido is not None and aluno_reconhecido.id != veiculo.aluno_id:
             raise AcessoNegado("O rosto reconhecido não corresponde ao aluno vinculado a esta TAG.")
 
-        ja_dentro = RegistroAcesso.objects.filter(
-            veiculo=veiculo, status=StatusAcesso.DENTRO
-        ).exists()
-        if ja_dentro:
-            raise AcessoNegado("Este veículo já possui uma entrada em aberto.")
-
-        _garantir_vaga(veiculo.tipo)
-
-        with transaction.atomic():
-            registro = RegistroAcesso.objects.create(veiculo=veiculo, operador=operador)
-            AcessoService._abrir_cancela(
-                TipoAbertura.AUTOMATICA, SentidoAbertura.ENTRADA,
-                motivo=f"Entrada liberada para {veiculo.placa}.",
-                veiculo=veiculo, registro=registro, operador=operador,
-            )
-        return registro
+        origem = " (TAG + reconhecimento facial)" if aluno_reconhecido is not None else ""
+        return AcessoService._entrar(veiculo, operador=operador, origem=origem)
 
     @staticmethod
-    def registrar_saida(tag_rfid: str) -> RegistroAcesso:
-        registro = RegistroAcesso.objects.select_related("veiculo").filter(
-            veiculo__tag_rfid=tag_rfid, status=StatusAcesso.DENTRO
-        ).order_by("-data_entrada").first()
-
-        if not registro:
+    def registrar_saida(tag_rfid: str, aluno_reconhecido=None) -> RegistroAcesso:
+        tag_rfid = AcessoService._tag_informada(tag_rfid)
+        registro_id = (
+            RegistroAcesso.objects
+            .filter(veiculo__tag_rfid=tag_rfid, status=StatusAcesso.DENTRO)
+            .order_by("-data_entrada").values_list("pk", flat=True).first()
+        )
+        if not registro_id:
             raise AcessoNegado("Não há entrada em aberto para esta TAG.")
+        origem = " (TAG + reconhecimento facial)" if aluno_reconhecido is not None else ""
+        return AcessoService._sair(registro_id, origem=origem, aluno_reconhecido=aluno_reconhecido)
 
-        with transaction.atomic():
-            registro.data_saida = timezone.now()
-            registro.status = StatusAcesso.FINALIZADO
-            registro.save(update_fields=["data_saida", "status"])
-            AcessoService._abrir_cancela(
-                TipoAbertura.AUTOMATICA, SentidoAbertura.SAIDA,
-                motivo=f"Saída liberada para {registro.veiculo.placa}.",
-                veiculo=registro.veiculo, registro=registro,
+    # ---------- Reconhecimento facial (protótipo da cancela, ADR-007) ----------
+
+    @staticmethod
+    def _exigir_rosto_sem_tag():
+        if not settings.ACESSO_FACIAL_SEM_TAG:
+            raise AcessoNegado(
+                "Informe a TAG RFID: o acesso automático exige TAG + rosto (RN07). "
+                "Para liberar só pelo rosto, ative ACESSO_FACIAL_SEM_TAG no .env."
             )
-        return registro
+
+    @staticmethod
+    def entrada_por_rosto(aluno, tag_rfid: str = "", operador=None) -> RegistroAcesso:
+        """Entrada automática a partir do rosto reconhecido.
+        - Com TAG: mesma regra de sempre (TAG + rosto precisam ser do mesmo aluno).
+        - Sem TAG (só se ACESSO_FACIAL_SEM_TAG=True): usa o único veículo autorizado do aluno;
+          com 2+ veículos autorizados não dá para saber qual está chegando, então pede a TAG."""
+        if aluno is None:
+            raise AcessoNegado("Rosto não reconhecido.")
+        if (tag_rfid or "").strip():
+            return AcessoService.validar_entrada(tag_rfid, aluno_reconhecido=aluno, operador=operador)
+
+        AcessoService._exigir_rosto_sem_tag()
+        if not aluno.ativo:
+            raise AcessoNegado("Veículo ou aluno não autorizado.")
+        veiculos = list(Veiculo.objects.select_related("aluno").filter(aluno=aluno, autorizado=True)[:2])
+        if not veiculos:
+            raise AcessoNegado("O aluno não possui veículo autorizado.")
+        if len(veiculos) > 1:
+            raise AcessoNegado(
+                "O aluno possui mais de um veículo autorizado: informe a TAG ou use a entrada manual."
+            )
+        return AcessoService._entrar(veiculos[0], operador=operador, origem=" (reconhecimento facial)")
+
+    @staticmethod
+    def saida_por_rosto(aluno, tag_rfid: str = "") -> RegistroAcesso:
+        """Saída automática a partir do rosto reconhecido (mesmas regras da entrada por rosto)."""
+        if aluno is None:
+            raise AcessoNegado("Rosto não reconhecido.")
+        if (tag_rfid or "").strip():
+            return AcessoService.registrar_saida(tag_rfid, aluno_reconhecido=aluno)
+
+        AcessoService._exigir_rosto_sem_tag()
+        registros = list(
+            RegistroAcesso.objects.filter(veiculo__aluno=aluno, status=StatusAcesso.DENTRO)
+            .values_list("pk", flat=True)[:2]
+        )
+        if not registros:
+            raise AcessoNegado("Não há entrada em aberto para este aluno.")
+        if len(registros) > 1:
+            raise AcessoNegado(
+                "O aluno tem mais de um veículo dentro do estacionamento: informe a TAG ou use a saída manual."
+            )
+        return AcessoService._sair(registros[0], origem=" (reconhecimento facial)")
+
+    # ---------- Controle direto da cancela ----------
+
+    @staticmethod
+    def fechar_cancela(operador, sentido: str) -> None:
+        """Fecha a cancela antes do fechamento automático do ESP. Não cria registro de acesso;
+        fica no log (campuspark.acesso) quem fechou."""
+        if operador is None:
+            raise AcessoNegado("Fechar a cancela exige um operador autenticado.")
+        if sentido not in SentidoAbertura.values:
+            raise AcessoNegado("Sentido inválido. Escolha entrada ou saída.")
+        try:
+            Cancela().fechar(sentido=sentido)
+        except CancelaIndisponivel as e:
+            raise CancelaFalhou(f"Não foi possível fechar a cancela. {e}") from e
+        logger.info("Cancela %s fechada manualmente pelo operador id=%s", sentido, operador.pk)
+
+    @staticmethod
+    def status_cancela() -> dict:
+        try:
+            return Cancela().status()
+        except CancelaIndisponivel as e:
+            return {"online": False, "erro": str(e)}
 
     @staticmethod
     def consultar_placa(placa: str):

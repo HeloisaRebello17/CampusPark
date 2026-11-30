@@ -8,6 +8,9 @@
 #   CampusPark_Reconhecimento.exe --camera 1       -> outra webcam
 #   CampusPark_Reconhecimento.exe --imagem foto.jpg  -> reconhece a partir de um arquivo (sem webcam)
 #   CampusPark_Reconhecimento.exe --teste          -> confere banco, modelos e webcam, sem abrir a tela
+#   CampusPark_Reconhecimento.exe --acesso entrada [--tag TAG1]
+#                                                  -> modo portaria: rosto reconhecido em 3 quadros
+#                                                     seguidos libera o acesso e abre a cancela (ADR-007)
 #
 # Na janela: ESC ou Q sai | R recarrega os rostos do banco.
 # O arquivo .env (DATABASE_URL etc.) precisa estar na MESMA pasta do .exe.
@@ -23,6 +26,11 @@ PASTA_APP = os.path.dirname(sys.executable) if CONGELADO else os.path.dirname(os
 # Recarrega os rostos do banco de tempos em tempos: alunos cadastrados com o programa
 # aberto passam a ser reconhecidos sem precisar reiniciar.
 RECARGA_CACHE_SEG = 30
+
+# Modo portaria (--acesso): quantos quadros seguidos com o mesmo aluno antes de liberar,
+# e por quanto tempo o mesmo aluno e ignorado depois de uma tentativa.
+CONFIRMACOES_ACESSO = 3
+ESPERA_MESMO_ALUNO_SEG = 15
 
 
 def preparar_django():
@@ -118,7 +126,22 @@ def modo_imagem(caminho):
     return 0
 
 
-def modo_webcam(camera_indice):
+def tentar_acesso(aluno, sentido, tag):
+    """Aplica as regras de acesso (AcessoService) e abre a cancela. Retorna (texto, liberado)."""
+    from apps.campuspark_acesso.services import AcessoNegado, AcessoService
+
+    try:
+        if sentido == "saida":
+            registro = AcessoService.saida_por_rosto(aluno, tag)
+        else:
+            registro = AcessoService.entrada_por_rosto(aluno, tag)
+    except AcessoNegado as exc:
+        return f"NEGADO: {exc}", False
+    rotulo = "Saida" if sentido == "saida" else "Entrada"
+    return f"{rotulo} LIBERADA: {registro.veiculo.placa}", True
+
+
+def modo_webcam(camera_indice, acesso=None, tag=""):
     import cv2
 
     from integrations.camera import Camera
@@ -133,6 +156,14 @@ def modo_webcam(camera_indice):
     if len(fr._cache_alunos) == 0:
         print("Nenhum aluno com rosto cadastrado ainda. Cadastre pela tela de cadastro de aluno.")
     print("Reconhecimento iniciado. ESC ou Q para sair | R recarrega os rostos do banco.")
+    if acesso:
+        print(f"Modo portaria: {acesso.upper()} {'com TAG ' + tag if tag else 'sem TAG'}. "
+              "O acesso e liberado quando o mesmo rosto aparece em "
+              f"{CONFIRMACOES_ACESSO} quadros seguidos.")
+
+    sequencia_id, sequencia_n = None, 0
+    ultima_tentativa = {}  # aluno_id -> time.time()
+    resultado_texto, resultado_cor, resultado_ate = "", (255, 255, 255), 0.0
 
     with Camera(camera_indice) as cam:
         while True:
@@ -144,6 +175,22 @@ def modo_webcam(camera_indice):
             frame = cam.capturar_frame()
             aluno, score = fr.reconhecer(frame)
             elapsed_ms = (time.time() - inicio) * 1000
+
+            if acesso:
+                if aluno is None:
+                    sequencia_id, sequencia_n = None, 0
+                elif time.time() - ultima_tentativa.get(aluno.id, 0) >= ESPERA_MESMO_ALUNO_SEG:
+                    sequencia_n = sequencia_n + 1 if sequencia_id == aluno.id else 1
+                    sequencia_id = aluno.id
+                    if sequencia_n >= CONFIRMACOES_ACESSO:
+                        ultima_tentativa[aluno.id] = time.time()
+                        sequencia_id, sequencia_n = None, 0
+                        resultado_texto, liberado = tentar_acesso(aluno, acesso, tag)
+                        resultado_cor = (0, 200, 0) if liberado else (0, 0, 220)
+                        resultado_ate = time.time() + 4
+                        print(f"[{time.strftime('%H:%M:%S')}] {aluno.nome_completo}: {resultado_texto}")
+                if time.time() < resultado_ate:
+                    cv2.putText(frame, resultado_texto[:60], (10, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.6, resultado_cor, 2)
 
             label, cor = cor_e_texto(aluno, score)
             cv2.putText(frame, label, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, cor, 2)
@@ -171,6 +218,9 @@ def main():
     parser.add_argument("--camera", type=int, default=0, help="Indice da webcam (padrao: 0).")
     parser.add_argument("--imagem", type=str, help="Reconhece a partir de um arquivo de imagem, sem webcam.")
     parser.add_argument("--teste", action="store_true", help="Verifica banco, modelos e webcam e sai.")
+    parser.add_argument("--acesso", choices=["entrada", "saida"],
+                        help="Modo portaria: libera o acesso e abre a cancela quando reconhece o rosto.")
+    parser.add_argument("--tag", default="", help="TAG RFID do veiculo (no modo --acesso).")
     args = parser.parse_args()
 
     preparar_django()
@@ -179,7 +229,7 @@ def main():
         return modo_teste(args.camera)
     if args.imagem:
         return modo_imagem(args.imagem)
-    return modo_webcam(args.camera)
+    return modo_webcam(args.camera, acesso=args.acesso, tag=args.tag.strip())
 
 
 if __name__ == "__main__":
