@@ -187,3 +187,32 @@ Para confirmar que ele acessa o banco, os modelos e a webcam:
 | Mudei o código e nada mudou no navegador | Rode `docker compose up --build`. |
 | Quero apagar tudo e começar do zero | `docker compose down -v` e depois `docker compose up --build`. |
 | Câmera não abre na tela de cadastro | Acesse por `http://localhost:8000`, não pelo IP da máquina: o navegador só libera a câmera em `localhost` ou `https`. |
+| Container `web` cai na subida com `column "exigir_face_saida" ... already exists` | Veja [Migration de saída pela face já aplicada](#migration-de-saída-pela-face-já-aplicada) abaixo. |
+
+### Migration de saída pela face já aplicada
+
+A migration da saída pela face foi renumerada de `0005_configuracaoestacionamento_exigir_face_saida`
+para `0006_configuracaoestacionamento_exigir_face_saida`, porque a `main` ganhou outra `0005`
+(`0005_registro_manual_e_visitante`). Quem já tinha rodado a versão antiga (branch `dev_julio`,
+antes da correção do PR #23) tem a coluna `exigir_face_saida` no banco, e o `migrate` falha ao tentar
+criá-la de novo.
+
+**Banco local do Docker (sem `.env`):** apague o banco e suba de novo (os dados locais são perdidos):
+
+```powershell
+docker compose down -v
+docker compose up --build
+```
+
+**Banco compartilhado (com `DATABASE_URL` no `.env`):** não apague nada; marque a `0006` como já
+aplicada, sem executá-la:
+
+```powershell
+docker compose run --rm --entrypoint "" web python manage.py migrate campuspark_acesso 0005_registro_manual_e_visitante
+docker compose run --rm --entrypoint "" web python manage.py migrate campuspark_acesso 0006 --fake
+docker compose up --build
+```
+
+> O `--entrypoint ""` pula o `migrate` automático (que é o que falha). Esses comandos usam a
+> `DATABASE_URL` do `.env`, por isso só servem para a opção B. Quem nunca rodou a versão antiga não
+> precisa fazer nada: `docker compose up --build` já aplica a `0005` e a `0006`.
