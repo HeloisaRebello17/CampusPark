@@ -168,8 +168,24 @@ class AcessoService:
         )
         if not registro_id:
             raise AcessoNegado("Não há entrada em aberto para esta TAG.")
+        # Módulo "saída pela face" (main): ligado, a saída pela TAG exige o rosto do dono do veículo.
+        # A conferência rosto x dono da TAG é feita em _sair, com o registro travado.
+        if aluno_reconhecido is None and ConfiguracaoEstacionamento.obter().exigir_face_saida:
+            raise AcessoNegado("A saída exige o reconhecimento facial do aluno.")
         origem = " (TAG + reconhecimento facial)" if aluno_reconhecido is not None else ""
         return AcessoService._sair(registro_id, origem=origem, aluno_reconhecido=aluno_reconhecido)
+
+    @staticmethod
+    def definir_face_saida(operador, ativo: bool) -> ConfiguracaoEstacionamento:
+        """Ativa/desativa o módulo de saída pela face. Qualquer operador autenticado pode alterar."""
+        if operador is None:
+            raise AcessoNegado("Alterar o módulo de saída pela face exige um operador autenticado.")
+        config = ConfiguracaoEstacionamento.obter()
+        config.exigir_face_saida = ativo
+        config.save(update_fields=["exigir_face_saida", "atualizado_em"])
+        estado = "ativado" if ativo else "desativado"
+        print(f"[CONFIGURACAO] Saida pela face {estado} por {operador.nome_completo}")
+        return config
 
     # ---------- Reconhecimento facial (protótipo da cancela, ADR-007) ----------
 
