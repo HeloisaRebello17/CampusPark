@@ -4,7 +4,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('campuspark_acesso', '0004_aberturacancela'),
+        ('campuspark_acesso', '0005_registro_manual_e_visitante'),
     ]
 
     operations = [
