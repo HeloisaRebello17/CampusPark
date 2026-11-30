@@ -35,5 +35,18 @@ services:
       retries: 20
     restart: unless-stopped
 
+  # Broker MQTT local, so para a simulacao da cancela (nao sobe no "docker compose up" normal).
+  # Uso: docker compose --profile simulacao up --build   (ver SIMULACAO_COMPLETA.md)
+  # Portas presas ao 127.0.0.1: o broker nao tem senha, entao nao fica exposto na rede.
+  mqtt:
+    image: eclipse-mosquitto:2
+    profiles: ["simulacao"]
+    ports:
+      - "127.0.0.1:1883:1883"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - ./hardware/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    restart: unless-stopped
+
 volumes:
   pgdata:

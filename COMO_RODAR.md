@@ -183,6 +183,9 @@ ESP32, que funciona mesmo com o ESP e o computador em redes diferentes, siga
 **[hardware/README.md](hardware/README.md)**: material, ligações, broker MQTT gratuito, gravação do
 firmware, `.env` e roteiro de testes.
 
+**Para rodar o sistema completo com a cancela simulada (sem placa, tudo no seu computador):**
+**[SIMULACAO_COMPLETA.md](SIMULACAO_COMPLETA.md)**.
+
 ---
 
 ## 8. Problemas comuns

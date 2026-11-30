@@ -1,2 +1,4 @@
 # Scripts que rodam dentro do container Linux precisam de quebra de linha LF
 *.sh text eol=lf
+# Config do Mosquitto lida dentro do container Linux
+*.conf text eol=lf

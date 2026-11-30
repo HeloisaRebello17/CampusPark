@@ -8,7 +8,8 @@
 #     diferentes (o servidor pode continuar em localhost, o ESP em qualquer Wi-Fi).
 #
 # Topicos (MQTT_TOPICO_BASE = "campuspark/cancela" por padrao):
-#   <base>/cmd     servidor -> ESP   {"id": "...", "acao": "abrir"|"fechar", "sentido": "ENTRADA"|"SAIDA"}
+#   <base>/cmd     servidor -> ESP   {"id": "...", "acao": "abrir"|"fechar", "sentido": "ENTRADA"|"SAIDA",
+#                                     "info": "texto curto p/ display (opcional, o firmware ignora)"}
 #   <base>/ack     ESP -> servidor   {"id": "...", "ok": true|false, "estado": "ABERTA"|"FECHADA", "erro": "..."}
 #   <base>/status  ESP (retain)      {"online": true|false, "entrada": "...", "saida": "...", ...}
 #
@@ -52,7 +53,7 @@ class Cancela:
         if self.modo == "simulado":
             print(f"[CANCELA] Abrindo cancela. {motivo}".strip())
             return {"ok": True, "estado": "ABERTA", "sentido": sentido, "simulado": True}
-        resposta = self._enviar_comando("abrir", sentido)
+        resposta = self._enviar_comando("abrir", sentido, info=motivo)
         logger.info("Cancela %s aberta pelo ESP. %s", sentido, motivo)
         return resposta
 
@@ -92,8 +93,9 @@ class Cancela:
         base = (_cfg("MQTT_TOPICO_BASE", "campuspark/cancela") or "campuspark/cancela").strip("/")
         return f"{base}/{sufixo}"
 
-    def _novo_cliente(self):
-        """Cria o cliente MQTT ja configurado (credenciais + TLS). Separado para os testes mockarem."""
+    def _novo_cliente(self, prefixo_id: str = "campuspark-servidor"):
+        """Cria o cliente MQTT ja configurado (credenciais + TLS). Separado para os testes mockarem.
+        Tambem usado pelo comando simular_esp (ESP32 simulado)."""
         host = _cfg("MQTT_HOST", "")
         if not host:
             raise CancelaIndisponivel("Cancela em modo MQTT, mas MQTT_HOST nao esta configurado no .env.")
@@ -104,7 +106,7 @@ class Cancela:
 
         cliente = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
-            client_id=f"campuspark-servidor-{uuid.uuid4().hex[:12]}",
+            client_id=f"{prefixo_id}-{uuid.uuid4().hex[:12]}",
             protocol=mqtt.MQTTv311,
         )
         usuario = _cfg("MQTT_USUARIO", "")
@@ -180,9 +182,12 @@ class Cancela:
             )
         return resultado
 
-    def _enviar_comando(self, acao: str, sentido: str) -> dict:
+    def _enviar_comando(self, acao: str, sentido: str, info: str = "") -> dict:
         comando_id = uuid.uuid4().hex
-        payload = json.dumps({"id": comando_id, "acao": acao, "sentido": sentido})
+        comando = {"id": comando_id, "acao": acao, "sentido": sentido}
+        if info:
+            comando["info"] = info[:80]  # so para exibir (cancela virtual); o firmware ignora
+        payload = json.dumps(comando)
 
         def publicar(cliente):
             cliente.publish(self._topico("cmd"), payload, qos=1)

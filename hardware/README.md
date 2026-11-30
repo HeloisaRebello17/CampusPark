@@ -21,7 +21,7 @@ a tela mostra o erro.
 
 | Tópico | Quem publica | Conteúdo |
 |---|---|---|
-| `campuspark/cancela/cmd` | Django | `{"id":"…","acao":"abrir"\|"fechar","sentido":"ENTRADA"\|"SAIDA"}` |
+| `campuspark/cancela/cmd` | Django | `{"id":"…","acao":"abrir"\|"fechar","sentido":"ENTRADA"\|"SAIDA","info":"texto p/ display"}` (o firmware ignora `info`) |
 | `campuspark/cancela/ack` | ESP32 | `{"id":"…","ok":true,"estado":"ABERTA"}` (mesmo `id` do comando) |
 | `campuspark/cancela/status` | ESP32 (retido) | `{"online":true,"entrada":"FECHADA","rssi":-60,…}`; ao cair: `{"online":false}` |
 
@@ -145,6 +145,98 @@ Depois rode `docker compose up --build`.
    **Dashboard**, configure as **vagas** (o padrão é 0, e com 0 vagas toda entrada é negada).
 3. Cadastre um aluno em http://localhost:8000/cadastro/ **tirando as fotos do rosto**. Depois,
    logado como esse aluno, cadastre um veículo **com TAG RFID** (ex.: `TAG001`).
+
+## 5.1 Testar sem a placa (simuladores)
+
+Dá para testar tudo antes de ter o ESP32 montado. Use **uma** das opções no lugar do ESP real
+(não deixe dois "ESPs" ligados no mesmo tópico ao mesmo tempo).
+
+### Opção A: ESP simulado em Python (mais rápido, sem instalar nada)
+
+Fala exatamente o mesmo protocolo do firmware e roda dentro do Docker, usando o broker do `.env`:
+
+```powershell
+docker compose exec web python manage.py simular_esp
+```
+
+O terminal desenha a cancela (ABERTA/FECHADA) a cada comando e fecha sozinho após 5 s. Variações
+úteis para os testes de falha:
+
+| Comando | Para testar |
+|---|---|
+| `... simular_esp --tempo-aberta 10` | Fechamento automático mais lento |
+| `... simular_esp --duas-cancelas` | Entrada e saída separadas |
+| `... simular_esp --recusar` | ESP recusando o comando: a tela mostra o erro e nada é gravado |
+| `... simular_esp --sem-resposta` | ESP mudo: o servidor dá timeout (teste 15) |
+| `Ctrl+C` | Desliga o ESP: a tela passa a mostrar **offline** |
+
+> Por padrão o simulador usa a credencial do **servidor** (`MQTT_USUARIO` do `.env`). Para testar
+> com a credencial do ESP: `--usuario cancela-esp32 --senha <senha>`.
+
+### Opção B: Cancela virtual animada (a mais visual — boa para apresentar)
+
+Uma página que faz o papel do ESP32 e mostra a cena inteira:
+- a rua com faixas de entrada e saída;
+- o braço da cancela subindo e descendo;
+- o semáforo e o display da portaria com a mensagem ("ACESSO LIBERADO · placa");
+- os carros passando;
+- o sensor que impede o fechamento em cima do carro;
+- o ESP32 piscando a cada mensagem e o log MQTT.
+
+Usa o mesmo protocolo do firmware, então o sistema não percebe a diferença.
+
+**Passo a passo:**
+
+1. **Porta WebSocket do broker:** o navegador fala MQTT por WebSocket. No HiveMQ Cloud, em
+   **Overview**, confira a porta **TLS WebSocket** (normalmente **8884**).
+2. **Abra a página:** dê dois cliques em `hardware/simulador_visual/index.html` (Chrome ou Edge).
+   O arquivo `mqtt.min.js` precisa ficar na mesma pasta.
+3. **Conecte:** preencha **Host** (URL do cluster), **Porta WS** (8884), **Usuário/Senha** (a
+   credencial do ESP) e o **Tópico base** (igual ao `MQTT_TOPICO_BASE` do `.env`) e clique em
+   **Conectar**. O ESP32 desenhado fica **online** e o display mostra "Sistema online".
+   A senha não é salva; host, usuário e tópico ficam lembrados no navegador.
+4. **Suba o sistema** com `CANCELA_MODO=mqtt` no `.env` (`docker compose up --build`) e abra
+   **http://localhost:8000/operador/cancela/**. "Cancela física (ESP32)" deve mostrar **online**.
+5. **Deixe as duas janelas lado a lado** (Windows + ← e Windows + →).
+6. **Roteiro de demonstração:**
+
+   | Na cancela virtual | No sistema | O que aparece |
+   |---|---|---|
+   | 🚗 Carro chegando (entrada) | — | O carro para na faixa amarela, com o semáforo vermelho |
+   | — | Abertura avulsa (motivo) → *Abrir cancela* | O braço sobe, o semáforo fica verde, o display mostra a mensagem e o carro passa |
+   | 🚗 Carro chegando (entrada) | Reconhecimento facial: TAG + *Ligar câmera*, rosto na frente | Depois de "3/3", ACESSO AUTORIZADO nas duas telas e o carro passa |
+   | 🚙 Carro chegando (saída) | Reconhecimento facial com sentido *Saída* | A saída abre e o carro sai pela faixa de baixo |
+   | Fecha sozinha após **2 s** | Abra e, com o carro embaixo, clique em *Fechar cancela agora* | O sensor pisca, a cancela **não fecha** e a tela avisa "obstáculo"; fecha depois que o carro passa |
+   | Simular defeito: **recusar** | Tente abrir | O display mostra ERRO e o sistema recusa: "Não foi possível abrir… Nada foi registrado" |
+   | Simular defeito: **não responder** | Tente abrir | Depois de `CANCELA_TIMEOUT` segundos, mesmo erro (timeout) |
+   | **Desligar ESP** | Recarregue a tela da cancela | Indicador **offline** (vem do Last Will) |
+   | Duas cancelas ☑ | Libere entrada e saída | Cada braço se move sozinho |
+
+> A página é só o "ESP": nenhuma regra de acesso roda nela. Os botões **bancada** equivalem às teclas
+> `a`/`f` do firmware: mexem só na cena e **não** passam pelo sistema nem geram registro.
+
+### Opção C: Wokwi (ESP32 virtual, roda o mesmo firmware com servo e LEDs na tela)
+
+O Wokwi (https://wokwi.com) simula o ESP32 no navegador e tem um Wi-Fi virtual com internet
+(`Wokwi-GUEST`, sem senha), então o ESP virtual conecta no HiveMQ como se fosse a placa.
+
+1. Em https://wokwi.com, crie um projeto novo **ESP32** (Arduino).
+2. Substitua o conteúdo de `sketch.ino` pelo de `hardware/esp32_cancela/esp32_cancela.ino`.
+3. Na aba `diagram.json`, cole o conteúdo de `hardware/wokwi/diagram.json`: ESP32, servo, LEDs,
+   buzzer e HC-SR04 já ligados nos mesmos pinos da montagem real.
+4. Clique na seta ao lado das abas › **New file…** e crie:
+   - `libraries.txt` com o conteúdo de `hardware/wokwi/libraries.txt`;
+   - `config.h` com o conteúdo do seu `config.example.h` preenchido, usando
+     `WIFI_SSID "Wokwi-GUEST"`, `WIFI_SENHA ""` e a linha `#define WIFI_CANAL 6` descomentada.
+5. Clique em ▶ (Start). O Monitor Serial do Wokwi deve mostrar WIFI, NTP e MQTT **ok**. Depois é só
+   seguir o roteiro abaixo: o servo virtual gira e os LEDs acendem.
+6. Teclas `a`/`f`/`s` funcionam no Monitor Serial do Wokwi (teste 1). Para o sensor, clique no
+   HC-SR04 durante a simulação e baixe a distância para menos de 12 cm (teste 17).
+
+> ⚠️ **Projetos salvos no Wokwi podem ficar públicos.** Não salve o projeto com a senha real do
+> broker no `config.h`: crie no HiveMQ uma credencial só para o simulador e apague-a depois, ou
+> rode sem salvar. O buzzer virtual pode ficar mudo (ele espera um tom, e o firmware liga o pino
+> direto); isso não afeta o teste.
 
 ## 6. Roteiro de testes
 

@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "author": "CampusPark",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-devkit-c-v4", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    { "type": "wokwi-servo", "id": "servo1", "top": -140, "left": 180, "attrs": {} },
+    { "type": "wokwi-led", "id": "ledVerde", "top": 20, "left": 220, "attrs": { "color": "green" } },
+    { "type": "wokwi-led", "id": "ledVermelho", "top": 20, "left": 280, "attrs": { "color": "red" } },
+    { "type": "wokwi-resistor", "id": "r1", "top": 110, "left": 200, "rotate": 90, "attrs": { "value": "220" } },
+    { "type": "wokwi-resistor", "id": "r2", "top": 110, "left": 260, "rotate": 90, "attrs": { "value": "220" } },
+    { "type": "wokwi-buzzer", "id": "bz1", "top": 180, "left": 220, "attrs": { "volume": "0.1" } },
+    { "type": "wokwi-hc-sr04", "id": "sensor1", "top": -150, "left": -200, "attrs": { "distance": "100" } }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+    [ "servo1:GND", "esp:GND.2", "black", [] ],
+    [ "servo1:V+", "esp:5V", "red", [] ],
+    [ "servo1:PWM", "esp:18", "orange", [] ],
+    [ "esp:25", "r1:1", "green", [] ],
+    [ "r1:2", "ledVerde:A", "green", [] ],
+    [ "ledVerde:C", "esp:GND.2", "black", [] ],
+    [ "esp:26", "r2:1", "red", [] ],
+    [ "r2:2", "ledVermelho:A", "red", [] ],
+    [ "ledVermelho:C", "esp:GND.2", "black", [] ],
+    [ "bz1:2", "esp:27", "purple", [] ],
+    [ "bz1:1", "esp:GND.2", "black", [] ],
+    [ "sensor1:VCC", "esp:5V", "red", [] ],
+    [ "sensor1:GND", "esp:GND.1", "black", [] ],
+    [ "sensor1:TRIG", "esp:32", "blue", [] ],
+    [ "sensor1:ECHO", "esp:34", "cyan", [] ]
+  ],
+  "dependencies": {}
+}

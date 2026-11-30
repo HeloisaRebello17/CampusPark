@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CampusPark — Cancela virtual (ESP32 simulado)</title>
+<!--
+  Cancela virtual do CampusPark.
+  Faz o papel do ESP32 (hardware/esp32_cancela) usando o MESMO protocolo MQTT:
+  recebe <base>/cmd, responde <base>/ack, publica <base>/status (retido) e deixa o Last Will.
+  Abra este arquivo com dois cliques (Chrome/Edge). Precisa de internet para falar com o broker.
+  Nao rode junto com o ESP real no mesmo topico: os dois responderiam ao mesmo comando.
+-->
+<style>
+  :root {
+    --azul: #1e3a8a; --azul-claro: #3b82f6; --fundo: #f1f5f9; --card: #ffffff;
+    --texto: #0f172a; --suave: #64748b; --verde: #16a34a; --vermelho: #dc2626; --laranja: #ea580c;
+    --borda: #e2e8f0;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Segoe UI", Inter, system-ui, sans-serif; background: var(--fundo); color: var(--texto); }
+  header {
+    display: flex; align-items: center; gap: 16px; padding: 14px 24px;
+    background: linear-gradient(90deg, #0f172a, var(--azul)); color: #fff;
+  }
+  header h1 { font-size: 18px; margin: 0; font-weight: 700; letter-spacing: .3px; }
+  header small { color: #cbd5e1; }
+  .pilula { margin-left: auto; padding: 6px 14px; border-radius: 999px; font-size: 13px; font-weight: 700; background: #475569; }
+  .pilula.online { background: var(--verde); }
+  .pilula.conectando { background: var(--laranja); }
+  .pilula.erro { background: var(--vermelho); }
+  .pilula.demo { background: #7c3aed; }
+  main { display: grid; grid-template-columns: minmax(0, 2.1fr) minmax(320px, 1fr); gap: 18px; padding: 18px 24px; }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--borda); border-radius: 14px; padding: 16px; box-shadow: 0 1px 2px rgba(0,0,0,.04); }
+  .card h2 { margin: 0 0 12px; font-size: 15px; }
+  .cena { align-self: start; }
+  .cena svg { width: 100%; height: auto; display: block; border-radius: 10px; }
+  .legenda { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 10px; font-size: 13px; color: var(--suave); }
+  .legenda b { color: var(--texto); }
+  .botoes { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  button {
+    border: 0; border-radius: 9px; padding: 9px 14px; font: inherit; font-size: 13px; font-weight: 600;
+    background: var(--azul); color: #fff; cursor: pointer;
+  }
+  button:hover { filter: brightness(1.12); }
+  button.sec { background: #e2e8f0; color: var(--texto); }
+  button.alerta { background: var(--laranja); }
+  button.ativo { background: var(--vermelho); color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  label { display: block; font-size: 12px; font-weight: 600; color: var(--suave); margin: 8px 0 4px; }
+  input[type=text], input[type=password], input[type=number] {
+    width: 100%; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font: inherit; font-size: 13px;
+  }
+  .linha { display: grid; grid-template-columns: 1fr 90px; gap: 8px; }
+  .opcoes { display: grid; gap: 6px; font-size: 13px; }
+  .opcoes label { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--texto); font-weight: 500; }
+  .dica { font-size: 12px; color: var(--suave); margin: 8px 0 0; }
+  .log { list-style: none; margin: 0; padding: 0; max-height: 300px; overflow-y: auto; font: 12px Consolas, monospace; }
+  .log li { padding: 5px 4px; border-bottom: 1px solid #f1f5f9; word-break: break-all; }
+  .log .tag { display: inline-block; min-width: 54px; font-weight: 700; }
+  .log .rx .tag { color: var(--azul-claro); }
+  .log .tx .tag { color: var(--verde); }
+  .log .err .tag, .log .err { color: var(--vermelho); }
+  .log .info .tag { color: var(--suave); }
+  details summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+  details ol { font-size: 13px; padding-left: 18px; color: #334155; }
+  .lateral { display: grid; gap: 18px; align-content: start; }
+
+  /* animacoes da cena */
+  .onda { opacity: 0; }
+  .sensor-ativo .onda { animation: pulso 1s infinite; }
+  .sensor-ativo .onda:nth-child(2) { animation-delay: .25s; }
+  .sensor-ativo .onda:nth-child(3) { animation-delay: .5s; }
+  @keyframes pulso { 0% { opacity: 0; } 30% { opacity: 1; } 100% { opacity: 0; } }
+  .led-esp { transition: fill .1s; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>CampusPark · Cancela virtual</h1>
+    <small>ESP32 simulado no navegador — mesmo protocolo MQTT do firmware</small>
+  </div>
+  <span class="pilula" id="pilula">desconectado</span>
+</header>
+
+<main>
+  <section class="card cena">
+    <svg id="cena" viewBox="0 0 960 400" role="img" aria-label="Cancela do estacionamento">
+      <defs>
+        <linearGradient id="ceu" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stop-color="#bfdbfe"/><stop offset="1" stop-color="#eff6ff"/>
+        </linearGradient>
+        <pattern id="listras" width="24" height="10" patternUnits="userSpaceOnUse">
+          <rect width="12" height="10" fill="#dc2626"/><rect x="12" width="12" height="10" fill="#ffffff"/>
+        </pattern>
+        <filter id="brilho" x="-100%" y="-100%" width="300%" height="300%">
+          <feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+        </filter>
+      </defs>
+
+      <!-- fundo -->
+      <rect width="960" height="150" fill="url(#ceu)"/>
+      <rect y="140" width="960" height="260" fill="#86efac"/>
+      <g fill="#ffffff" opacity=".85">
+        <ellipse cx="300" cy="45" rx="46" ry="14"/><ellipse cx="330" cy="38" rx="30" ry="12"/>
+        <ellipse cx="640" cy="60" rx="40" ry="12"/><ellipse cx="668" cy="54" rx="26" ry="10"/>
+      </g>
+
+      <!-- predio da faculdade -->
+      <g transform="translate(410,40)">
+        <rect width="150" height="100" fill="#e2e8f0" stroke="#94a3b8"/>
+        <rect y="-14" width="150" height="16" fill="#1e3a8a"/>
+        <text x="75" y="-3" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">CATÓLICA SC</text>
+        <g fill="#93c5fd">
+          <rect x="12" y="14" width="24" height="18"/><rect x="48" y="14" width="24" height="18"/>
+          <rect x="84" y="14" width="24" height="18"/><rect x="120" y="14" width="18" height="18"/>
+          <rect x="12" y="46" width="24" height="18"/><rect x="48" y="46" width="24" height="18"/>
+          <rect x="84" y="46" width="24" height="18"/><rect x="120" y="46" width="18" height="18"/>
+        </g>
+        <rect x="62" y="74" width="26" height="26" fill="#475569"/>
+      </g>
+
+      <!-- guarita com display -->
+      <g transform="translate(30,32)">
+        <rect width="190" height="112" rx="6" fill="#f8fafc" stroke="#94a3b8"/>
+        <rect y="-10" width="190" height="16" rx="4" fill="#1e3a8a"/>
+        <text x="95" y="2" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">PORTARIA · CAMPUSPARK</text>
+        <rect x="12" y="22" width="166" height="52" rx="5" fill="#1f2937"/>
+        <rect x="18" y="28" width="154" height="40" rx="3" fill="#a3e635" id="lcdFundo"/>
+        <text id="lcd1" x="24" y="44" font-family="Consolas, monospace" font-size="13" font-weight="700" fill="#14532d">CAMPUSPARK</text>
+        <text id="lcd2" x="24" y="61" font-family="Consolas, monospace" font-size="13" fill="#14532d">Aguardando...</text>
+        <text x="95" y="98" text-anchor="middle" font-size="10" fill="#64748b">display da cancela</text>
+      </g>
+
+      <!-- ESP32 -->
+      <g transform="translate(780,26)">
+        <g id="wifi" fill="none" stroke="#1e3a8a" stroke-width="3" stroke-linecap="round" opacity=".2">
+          <path d="M120 22 a12 12 0 0 1 16 0"/><path d="M115 16 a20 20 0 0 1 26 0"/><path d="M110 10 a28 28 0 0 1 36 0"/>
+        </g>
+        <circle cx="128" cy="28" r="3" fill="#1e3a8a"/>
+        <rect x="0" y="30" width="150" height="70" rx="6" fill="#1e293b"/>
+        <g fill="#cbd5e1">
+          <rect x="8" y="26" width="4" height="6"/><rect x="20" y="26" width="4" height="6"/><rect x="32" y="26" width="4" height="6"/>
+          <rect x="44" y="26" width="4" height="6"/><rect x="56" y="26" width="4" height="6"/><rect x="68" y="26" width="4" height="6"/>
+          <rect x="8" y="98" width="4" height="6"/><rect x="20" y="98" width="4" height="6"/><rect x="32" y="98" width="4" height="6"/>
+          <rect x="44" y="98" width="4" height="6"/><rect x="56" y="98" width="4" height="6"/><rect x="68" y="98" width="4" height="6"/>
+        </g>
+        <rect x="70" y="42" width="46" height="40" rx="3" fill="#94a3b8"/>
+        <text x="93" y="66" text-anchor="middle" font-size="11" font-weight="700" fill="#1e293b">ESP32</text>
+        <circle class="led-esp" id="ledEsp" cx="20" cy="50" r="5" fill="#1e40af"/>
+        <text x="32" y="54" font-size="9" fill="#cbd5e1">MQTT</text>
+        <text id="espEstado" x="12" y="76" font-size="10" font-weight="700" fill="#f87171">offline</text>
+      </g>
+
+      <!-- vias -->
+      <rect y="160" width="960" height="84" fill="#475569"/>
+      <rect y="244" width="960" height="14" fill="#cbd5e1"/>
+      <rect y="258" width="960" height="84" fill="#475569"/>
+      <g stroke="#f8fafc" stroke-width="3" stroke-dasharray="26 18" opacity=".6">
+        <line x1="0" y1="163" x2="960" y2="163"/><line x1="0" y1="339" x2="960" y2="339"/>
+      </g>
+      <text x="40" y="236" font-size="15" font-weight="800" fill="#f8fafc" opacity=".55">ENTRADA →</text>
+      <text x="830" y="334" font-size="15" font-weight="800" fill="#f8fafc" opacity=".55">← SAÍDA</text>
+
+      <!-- faixa de parada -->
+      <rect x="372" y="166" width="5" height="76" fill="#fde047" opacity=".8"/>
+      <rect x="583" y="262" width="5" height="76" fill="#fde047" opacity=".8"/>
+
+      <!-- postes, semaforos e sensores (atras dos carros) -->
+      <g id="posteEntrada">
+        <rect x="553" y="196" width="14" height="46" fill="#334155"/>
+        <rect x="580" y="140" width="4" height="60" fill="#334155"/>
+        <rect x="570" y="112" width="24" height="44" rx="5" fill="#111827"/>
+        <circle id="luzVermelhaE" cx="582" cy="124" r="7" fill="#7f1d1d"/>
+        <circle id="luzVerdeE" cx="582" cy="144" r="7" fill="#14532d"/>
+        <g id="sensorE" transform="translate(520,242)">
+          <rect x="-12" y="-2" width="24" height="10" rx="2" fill="#0f172a"/>
+          <circle cx="-5" cy="3" r="3" fill="#94a3b8"/><circle cx="5" cy="3" r="3" fill="#94a3b8"/>
+          <g fill="none" stroke="#38bdf8" stroke-width="2">
+            <path class="onda" d="M-10 -6 a12 12 0 0 1 20 0"/><path class="onda" d="M-16 -12 a20 20 0 0 1 32 0"/><path class="onda" d="M-22 -18 a28 28 0 0 1 44 0"/>
+          </g>
+        </g>
+      </g>
+
+      <!-- bracos (pivo no poste) -->
+      <g id="bracoEntrada">
+        <rect x="378" y="191" width="186" height="10" rx="4" fill="url(#listras)" stroke="#7f1d1d" stroke-width="1"/>
+        <circle cx="560" cy="196" r="9" fill="#1f2937"/>
+      </g>
+      <!-- carros da entrada (faixa de tras) -->
+      <g id="carrosE"></g>
+
+      <!-- faixa da frente (saida): desenhada depois para o braco erguido ficar na frente da outra faixa -->
+      <g id="posteSaida">
+        <rect x="393" y="294" width="14" height="46" fill="#334155"/>
+        <rect x="376" y="238" width="4" height="60" fill="#334155"/>
+        <rect x="366" y="210" width="24" height="44" rx="5" fill="#111827"/>
+        <circle id="luzVermelhaS" cx="378" cy="222" r="7" fill="#7f1d1d"/>
+        <circle id="luzVerdeS" cx="378" cy="242" r="7" fill="#14532d"/>
+        <g id="sensorS" transform="translate(440,340)">
+          <rect x="-12" y="-2" width="24" height="10" rx="2" fill="#0f172a"/>
+          <circle cx="-5" cy="3" r="3" fill="#94a3b8"/><circle cx="5" cy="3" r="3" fill="#94a3b8"/>
+          <g fill="none" stroke="#38bdf8" stroke-width="2">
+            <path class="onda" d="M-10 -6 a12 12 0 0 1 20 0"/><path class="onda" d="M-16 -12 a20 20 0 0 1 32 0"/><path class="onda" d="M-22 -18 a28 28 0 0 1 44 0"/>
+          </g>
+        </g>
+      </g>
+      <g id="bracoSaida">
+        <rect x="396" y="289" width="186" height="10" rx="4" fill="url(#listras)" stroke="#7f1d1d" stroke-width="1"/>
+        <circle cx="400" cy="294" r="9" fill="#1f2937"/>
+      </g>
+      <g id="carrosS"></g>
+
+
+      <!-- placa "lotado"/estado -->
+      <g transform="translate(250,112)">
+        <rect width="120" height="34" rx="6" fill="#0f172a"/>
+        <text id="placaEstado" x="60" y="22" text-anchor="middle" font-size="13" font-weight="800" fill="#f87171">FECHADA</text>
+      </g>
+    </svg>
+
+    <div class="legenda">
+      <span>Entrada: <b id="estEntrada">FECHADA</b></span>
+      <span>Saída: <b id="estSaida">FECHADA</b></span>
+      <span>Sensor: <b id="estSensor">livre</b></span>
+      <span>Comandos recebidos: <b id="contCmd">0</b></span>
+    </div>
+
+    <div class="botoes">
+      <button type="button" id="btnCarroE">🚗 Carro chegando (entrada)</button>
+      <button type="button" id="btnCarroS">🚙 Carro chegando (saída)</button>
+      <button type="button" class="sec" id="btnObstaculo">🧍 Obstáculo sob a cancela</button>
+      <button type="button" class="sec" id="btnAbrirLocal" title="Como digitar 'a' no Monitor Serial: não passa pelo sistema nem gera registro">Abrir local (bancada)</button>
+      <button type="button" class="sec" id="btnFecharLocal">Fechar local (bancada)</button>
+    </div>
+    <p class="dica">“Carro chegando” só coloca o carro na fila: ele espera a cancela abrir. Quem manda abrir é o sistema (tela do operador ou reconhecimento facial). Os botões “bancada” mexem só nesta tela, como as teclas a/f do firmware.</p>
+  </section>
+
+  <aside class="lateral">
+    <section class="card">
+      <h2>1. Conectar ao broker</h2>
+      <label for="host">Host do cluster (HiveMQ › Overview › URL)</label>
+      <input type="text" id="host" placeholder="abc123.s1.eu.hivemq.cloud" autocomplete="off">
+      <div class="linha">
+        <div>
+          <label for="usuario">Usuário (credencial do ESP)</label>
+          <input type="text" id="usuario" placeholder="cancela-esp32" autocomplete="off">
+        </div>
+        <div>
+          <label for="porta">Porta WS</label>
+          <input type="number" id="porta" value="8884">
+        </div>
+      </div>
+      <label for="senha">Senha (fica só na memória desta aba)</label>
+      <input type="password" id="senha" autocomplete="off">
+      <label for="base">Tópico base (igual ao MQTT_TOPICO_BASE do .env)</label>
+      <input type="text" id="base" value="campuspark/cancela">
+      <div class="botoes">
+        <button type="button" id="btnConectar">Conectar</button>
+        <button type="button" class="sec" id="btnDesconectar" disabled>Desligar ESP</button>
+      </div>
+      <p class="dica">Não deixe o ESP real (nem o <code>simular_esp</code>) ligado no mesmo tópico ao mesmo tempo.</p>
+    </section>
+
+    <section class="card">
+      <h2>2. Comportamento do ESP</h2>
+      <div class="opcoes">
+        <label><input type="checkbox" id="duas"> Duas cancelas (entrada e saída separadas)</label>
+        <label>Fecha sozinha após <input type="number" id="tempo" value="5" min="2" max="30" style="width:64px"> s</label>
+        <label><input type="radio" name="falha" value="nenhuma" checked> Funcionando normalmente</label>
+        <label><input type="radio" name="falha" value="recusar"> Simular defeito: recusar comandos</label>
+        <label><input type="radio" name="falha" value="sem_resposta"> Simular defeito: não responder (timeout)</label>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Mensagens MQTT</h2>
+      <ul class="log" id="log"></ul>
+    </section>
+
+    <section class="card">
+      <details>
+        <summary>Como usar</summary>
+        <ol>
+          <li>Preencha host, usuário e senha do HiveMQ e clique em <b>Conectar</b>. O ESP32 da cena fica <b>online</b>.</li>
+          <li>No sistema (<code>CANCELA_MODO=mqtt</code> no <code>.env</code>), abra <b>http://localhost:8000/operador/cancela/</b>: a cancela aparece <b>online</b>.</li>
+          <li>Coloque as duas janelas lado a lado. Clique em <b>Carro chegando</b> e libere pelo sistema (abertura avulsa, simulação ou reconhecimento facial): a cancela sobe, o semáforo fica verde e o carro passa.</li>
+          <li>Com o carro embaixo da cancela, o sensor impede o fechamento.</li>
+          <li>Teste os defeitos em “Comportamento do ESP” ou clique em <b>Desligar ESP</b>: o sistema recusa o acesso e não grava nada.</li>
+        </ol>
+      </details>
+    </section>
+  </aside>
+</main>
+
+<script src="mqtt.min.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ---------------- estado ----------------
+  const S = {
+    cliente: null, conectado: false, base: "campuspark/cancela",
+    duas: false, tempoAberta: 5, falha: "nenhuma", obstaculoManual: false,
+    ultimoId: null, ultimoOk: true, comandos: 0,
+    cancelas: { ENTRADA: { aberta: false, ate: 0, ang: 0 }, SAIDA: { aberta: false, ate: 0, ang: 0 } },
+    carros: { ENTRADA: [], SAIDA: [] },
+    lcd: { l1: "CAMPUSPARK", l2: "Aguardando...", ate: 0, desloc: 0 },
+  };
+
+  // geometria das faixas (ver o SVG)
+  const FAIXA = {
+    ENTRADA: { y: 184, dir: 1, inicio: -150, fim: 1000, parada: 372, zona: [378, 566] },
+    SAIDA:   { y: 282, dir: -1, inicio: 1000, fim: -150, parada: 588, zona: [394, 582] },
+  };
+  const CARRO_LARG = 120;
+  const CORES = ["#ef4444", "#3b82f6", "#f59e0b", "#10b981", "#8b5cf6", "#ec4899", "#0ea5e9", "#f97316"];
+  const $ = (id) => document.getElementById(id);
+
+  // Com uma cancela so, entrada e saida usam o mesmo braco (igual ao firmware).
+  const chave = (sentido) => (S.duas && sentido === "SAIDA" ? "SAIDA" : "ENTRADA");
+
+  // ---------------- log ----------------
+  function log(tipo, rotulo, texto) {
+    const li = document.createElement("li");
+    li.className = tipo;
+    const hora = new Date().toLocaleTimeString("pt-BR");
+    const tag = document.createElement("span");
+    tag.className = "tag";
+    tag.textContent = rotulo;
+    li.append(`${hora} `, tag, ` ${texto}`);
+    $("log").prepend(li);
+    while ($("log").children.length > 80) $("log").lastChild.remove();
+  }
+
+  function piscarLed() {
+    $("ledEsp").setAttribute("fill", "#60a5fa");
+    $("ledEsp").setAttribute("filter", "url(#brilho)");
+    setTimeout(() => { $("ledEsp").setAttribute("fill", "#1e40af"); $("ledEsp").removeAttribute("filter"); }, 180);
+  }
+
+  function lcd(l1, l2, segundos) {
+    S.lcd = { l1, l2: l2 || "", ate: segundos ? performance.now() + segundos * 1000 : 0, desloc: 0 };
+  }
+
+  // ---------------- sensor ----------------
+  function carroSobBraco(faixa) {
+    const f = FAIXA[faixa];
+    return S.carros[faixa].some((c) => c.x + CARRO_LARG > f.zona[0] && c.x < f.zona[1]);
+  }
+  function obstaculo(ch) {
+    // o sensor manual fica na cancela de ENTRADA (como no firmware); carros contam nas duas faixas
+    const faixas = S.duas ? [ch] : ["ENTRADA", "SAIDA"];
+    return (ch === "ENTRADA" && S.obstaculoManual) || faixas.some(carroSobBraco);
+  }
+
+  // ---------------- acoes da cancela ----------------
+  function abrir(sentido, info) {
+    const c = S.cancelas[chave(sentido)];
+    c.aberta = true;
+    c.ate = performance.now() + S.tempoAberta * 1000;
+    lcd(sentido === "SAIDA" ? "SAIDA LIBERADA" : "ACESSO LIBERADO", info || "Boa aula!", S.tempoAberta + 1);
+    if (!S.carros[sentido].length) novoCarro(sentido);  // ninguem na fila: aparece um carro para passar
+    publicarStatus();
+  }
+
+  function fechar(sentido) {
+    const ch = chave(sentido);
+    if (obstaculo(ch)) return false;
+    S.cancelas[ch].aberta = false;
+    publicarStatus();
+    return true;
+  }
+
+  function txt(sentido) { return S.cancelas[chave(sentido)].aberta ? "ABERTA" : "FECHADA"; }
+
+  // ---------------- MQTT ----------------
+  function topico(s) { return `${S.base}/${s}`; }
+
+  function publicar(sufixo, dados, retido) {
+    if (!S.conectado) return;
+    S.cliente.publish(topico(sufixo), JSON.stringify(dados), { qos: 1, retain: !!retido });
+    if (sufixo !== "status") log("tx", "⬆ " + sufixo, JSON.stringify(dados));
+  }
+
+  function publicarStatus() {
+    const dados = { online: true, entrada: txt("ENTRADA"), duas_cancelas: S.duas, rssi: -45, ip: "navegador", simulado: true };
+    if (S.duas) dados.saida = txt("SAIDA");
+    publicar("status", dados, true);
+  }
+
+  function ack(id, ok, sentido, erro) {
+    const dados = { id, ok, sentido, estado: txt(sentido) };
+    if (erro) dados.erro = erro;
+    publicar("ack", dados, false);
+  }
+
+  function aoReceberComando(texto) {
+    piscarLed();
+    let cmd;
+    try { cmd = JSON.parse(texto); } catch (e) { log("err", "⬇ cmd", "JSON inválido, ignorado"); return; }
+    S.comandos += 1;
+    $("contCmd").textContent = S.comandos;
+    log("rx", "⬇ cmd", texto);
+
+    const id = cmd.id || "", acao = cmd.acao || "", sentido = cmd.sentido || "ENTRADA";
+    if (!id) return;
+    if (id === S.ultimoId) { ack(id, S.ultimoOk, sentido); return; }  // QoS 1 repetido
+
+    if (S.falha === "sem_resposta") {
+      log("err", "defeito", "simulando ESP mudo: comando não confirmado");
+      lcd("SEM RESPOSTA", "(defeito simulado)", 4);
+      return;
+    }
+    if (S.falha === "recusar") {
+      S.ultimoId = id; S.ultimoOk = false;
+      ack(id, false, sentido, "recusado pelo simulador (defeito simulado)");
+      lcd("ERRO NA CANCELA", "(defeito simulado)", 4);
+      return;
+    }
+    if ((sentido !== "ENTRADA" && sentido !== "SAIDA") || (acao !== "abrir" && acao !== "fechar")) {
+      S.ultimoId = id; S.ultimoOk = false;
+      ack(id, false, sentido, "comando invalido");
+      return;
+    }
+
+    let ok = true, erro = null;
+    if (acao === "abrir") abrir(sentido, cmd.info);
+    else if (!fechar(sentido)) { ok = false; erro = "obstaculo sob a cancela"; }
+    S.ultimoId = id; S.ultimoOk = ok;
+    ack(id, ok, sentido, erro);
+  }
+
+  function conectar() {
+    const host = $("host").value.trim(), porta = parseInt($("porta").value, 10) || 8884;
+    const usuario = $("usuario").value.trim(), senha = $("senha").value;
+    S.base = ($("base").value.trim() || "campuspark/cancela").replace(/\/+$/, "");
+    if (!host) { alertaCampo("host"); return; }
+    if (typeof mqtt === "undefined") { log("err", "erro", "mqtt.min.js não carregou (ele precisa estar na mesma pasta)"); return; }
+    try { localStorage.setItem("cp-sim", JSON.stringify({ host, porta, usuario, base: S.base })); } catch (e) { /* sem storage */ }
+
+    desconectar(false);
+    pilula("conectando", "conectando...");
+    // broker na propria maquina (testes) usa ws://; na nuvem (HiveMQ) sempre wss:// (TLS)
+    const local = host === "localhost" || host === "127.0.0.1";
+    const url = `${local ? "ws" : "wss"}://${host}:${porta}/mqtt`;
+    log("info", "conectar", url);
+    S.cliente = mqtt.connect(url, {
+      username: usuario || undefined, password: senha || undefined,
+      clientId: "campuspark-esp-visual-" + Math.random().toString(16).slice(2, 10),
+      clean: true, connectTimeout: 10000, reconnectPeriod: 4000, keepalive: 30,
+      will: { topic: topico("status"), payload: JSON.stringify({ online: false }), qos: 1, retain: true },
+    });
+    S.cliente.on("connect", () => {
+      S.conectado = true;
+      S.cliente.subscribe(topico("cmd"), { qos: 1 });
+      publicarStatus();
+      pilula("online", "ESP32 online");
+      log("info", "online", `ouvindo ${topico("cmd")}`);
+      $("btnDesconectar").disabled = false;
+      lcd("CAMPUSPARK", "Sistema online");
+    });
+    S.cliente.on("message", (t, payload) => { if (t === topico("cmd")) aoReceberComando(payload.toString()); });
+    S.cliente.on("reconnect", () => pilula("conectando", "reconectando..."));
+    S.cliente.on("offline", () => { S.conectado = false; pilula("erro", "sem conexão"); });
+    S.cliente.on("close", () => { S.conectado = false; });
+    S.cliente.on("error", (e) => { log("err", "erro", e && e.message ? e.message : String(e)); pilula("erro", "erro"); });
+  }
+
+  function desconectar(avisar) {
+    if (!S.cliente) return;
+    const c = S.cliente;
+    S.cliente = null;
+    if (S.conectado) c.publish(topico("status"), JSON.stringify({ online: false }), { qos: 1, retain: true });
+    S.conectado = false;
+    c.end(false);
+    $("btnDesconectar").disabled = true;
+    if (avisar) { log("info", "offline", "ESP desligado (status offline publicado)"); pilula("", "desconectado"); lcd("SEM CONEXAO", ""); }
+  }
+
+  function pilula(classe, texto) { const p = $("pilula"); p.className = "pilula " + classe; p.textContent = texto; }
+  function alertaCampo(id) { $(id).focus(); $(id).style.borderColor = "#dc2626"; setTimeout(() => ($(id).style.borderColor = ""), 1500); }
+
+  // ---------------- carros ----------------
+  const NS = "http://www.w3.org/2000/svg";
+  function el(tag, attrs, pai) {
+    const e = document.createElementNS(NS, tag);
+    Object.entries(attrs).forEach(([k, v]) => e.setAttribute(k, v));
+    if (pai) pai.appendChild(e);
+    return e;
+  }
+
+  function novoCarro(faixa) {
+    const f = FAIXA[faixa];
+    const fila = S.carros[faixa];
+    if (fila.length >= 3) return;
+    const ultimo = fila[fila.length - 1];
+    // entra atras do ultimo da fila, se houver
+    let x = f.inicio;
+    if (ultimo) x = f.dir > 0 ? Math.min(f.inicio, ultimo.x - CARRO_LARG - 30) : Math.max(f.inicio, ultimo.x + CARRO_LARG + 30);
+    const cor = CORES[Math.floor(Math.random() * CORES.length)];
+    const g = el("g", {}, $(faixa === "ENTRADA" ? "carrosE" : "carrosS"));
+    const corpo = el("g", { transform: f.dir < 0 ? `translate(${CARRO_LARG},0) scale(-1,1)` : "" }, g);
+    el("path", { d: "M8 22 Q10 12 26 12 L36 2 Q40 0 46 0 L84 0 Q90 0 94 4 L104 14 Q118 16 120 26 L120 40 L0 40 L0 30 Q0 22 8 22 Z", fill: cor, stroke: "rgba(0,0,0,.25)" }, corpo);
+    el("path", { d: "M40 4 L60 4 L60 14 L31 14 Z", fill: "#e0f2fe" }, corpo);
+    el("path", { d: "M64 4 L84 4 Q88 4 90 7 L97 14 L64 14 Z", fill: "#e0f2fe" }, corpo);
+    el("rect", { x: 114, y: 24, width: 6, height: 6, rx: 1, fill: "#fde047" }, corpo);
+    el("rect", { x: 0, y: 24, width: 5, height: 6, rx: 1, fill: "#ef4444" }, corpo);
+    el("circle", { cx: 26, cy: 42, r: 10, fill: "#111827" }, corpo);
+    el("circle", { cx: 26, cy: 42, r: 4, fill: "#9ca3af" }, corpo);
+    el("circle", { cx: 94, cy: 42, r: 10, fill: "#111827" }, corpo);
+    el("circle", { cx: 94, cy: 42, r: 4, fill: "#9ca3af" }, corpo);
+    fila.push({ x, g, faixa });
+  }
+
+  function moverCarros(dt) {
+    ["ENTRADA", "SAIDA"].forEach((faixa) => {
+      const f = FAIXA[faixa], fila = S.carros[faixa];
+      const liberada = S.cancelas[chave(faixa)].ang > 75;
+      const vel = 0.11 * dt; // px por ms (devagar, para dar tempo de ver o sensor agir)
+      for (let i = 0; i < fila.length; i++) {
+        const c = fila[i];
+        let alvo = c.x + f.dir * vel;
+        const frente = (x) => (f.dir > 0 ? x + CARRO_LARG : x);
+        const jaPassou = f.dir > 0 ? frente(c.x) > f.parada + 2 : frente(c.x) < f.parada - 2;
+        if (!jaPassou && !liberada) {
+          // para na faixa amarela
+          if (f.dir > 0 && frente(alvo) > f.parada) alvo = f.parada - CARRO_LARG;
+          if (f.dir < 0 && frente(alvo) < f.parada) alvo = f.parada;
+        }
+        if (i > 0) {  // nao encosta no carro da frente
+          const ant = fila[i - 1];
+          if (f.dir > 0) alvo = Math.min(alvo, ant.x - CARRO_LARG - 24);
+          else alvo = Math.max(alvo, ant.x + CARRO_LARG + 24);
+        }
+        c.x = alvo;
+        c.g.setAttribute("transform", `translate(${c.x.toFixed(1)},${f.y})`);
+      }
+      // remove quem saiu da tela
+      while (fila.length && (f.dir > 0 ? fila[0].x > f.fim : fila[0].x < f.fim)) fila.shift().g.remove();
+    });
+  }
+
+  // ---------------- desenho ----------------
+  function desenharCancela(nome, ch, pivoX, pivoY, sinal) {
+    const c = S.cancelas[ch];
+    $("braco" + nome).setAttribute("transform", `rotate(${(sinal * c.ang).toFixed(1)} ${pivoX} ${pivoY})`);
+    const aberta = c.aberta || c.ang > 5;
+    const sufixo = nome === "Entrada" ? "E" : "S";
+    $("luzVerde" + sufixo).setAttribute("fill", aberta ? "#22c55e" : "#14532d");
+    $("luzVermelha" + sufixo).setAttribute("fill", aberta ? "#7f1d1d" : "#ef4444");
+    $("luzVerde" + sufixo).setAttribute("filter", aberta ? "url(#brilho)" : "");
+    $("luzVermelha" + sufixo).setAttribute("filter", aberta ? "" : "url(#brilho)");
+  }
+
+  function desenharLcd(agora) {
+    if (S.lcd.ate && agora > S.lcd.ate) {
+      S.lcd = { l1: S.conectado ? "CAMPUSPARK" : "SEM CONEXAO", l2: S.conectado ? "Aguardando..." : "", ate: 0, desloc: 0 };
+    }
+    const MAX = 20;
+    let l2 = S.lcd.l2;
+    if (l2.length > MAX) {
+      const texto = l2 + "   ·   ";
+      const i = Math.floor(agora / 220) % texto.length;
+      l2 = (texto + texto).slice(i, i + MAX);
+    }
+    $("lcd1").textContent = S.lcd.l1.slice(0, MAX);
+    $("lcd2").textContent = l2;
+  }
+
+  let anterior = performance.now();
+  function quadro(agora) {
+    const dt = Math.min(agora - anterior, 50);
+    anterior = agora;
+
+    // fechamento automatico (nunca em cima de obstaculo)
+    ["ENTRADA", "SAIDA"].forEach((ch) => {
+      const c = S.cancelas[ch];
+      if (c.aberta && agora >= c.ate && !obstaculo(ch)) {
+        c.aberta = false;
+        log("info", "auto", `cancela ${ch.toLowerCase()} fechou sozinha`);
+        publicarStatus();
+      }
+      const alvo = c.aberta ? 88 : 0;
+      c.ang += (alvo - c.ang) * Math.min(1, dt / 160);
+    });
+
+    moverCarros(dt);
+    desenharCancela("Entrada", "ENTRADA", 560, 196, 1);
+    desenharCancela("Saida", chave("SAIDA"), 400, 294, -1);
+
+    const sensE = obstaculo("ENTRADA"), sensS = S.duas ? obstaculo("SAIDA") : sensE;
+    $("sensorE").classList.toggle("sensor-ativo", sensE);
+    $("sensorS").classList.toggle("sensor-ativo", sensS);
+    $("estSensor").textContent = sensE || sensS ? "obstáculo detectado" : "livre";
+    $("estEntrada").textContent = txt("ENTRADA");
+    $("estSaida").textContent = txt("SAIDA") + (S.duas ? "" : " (mesma cancela)");
+    const algumaAberta = S.cancelas.ENTRADA.aberta || S.cancelas.SAIDA.aberta;
+    $("placaEstado").textContent = algumaAberta ? "ABERTA" : "FECHADA";
+    $("placaEstado").setAttribute("fill", algumaAberta ? "#4ade80" : "#f87171");
+    $("wifi").setAttribute("opacity", S.conectado ? "1" : ".2");
+    $("espEstado").textContent = S.conectado ? "online" : "offline";
+    $("espEstado").setAttribute("fill", S.conectado ? "#4ade80" : "#f87171");
+    desenharLcd(agora);
+    requestAnimationFrame(quadro);
+  }
+
+  // ---------------- controles ----------------
+  $("btnConectar").addEventListener("click", conectar);
+  $("btnDesconectar").addEventListener("click", () => desconectar(true));
+  $("btnCarroE").addEventListener("click", () => novoCarro("ENTRADA"));
+  $("btnCarroS").addEventListener("click", () => novoCarro("SAIDA"));
+  $("btnObstaculo").addEventListener("click", (e) => {
+    S.obstaculoManual = !S.obstaculoManual;
+    e.currentTarget.classList.toggle("ativo", S.obstaculoManual);
+  });
+  $("btnAbrirLocal").addEventListener("click", () => { abrir("ENTRADA", "Teste de bancada"); log("info", "bancada", "abrir (local, sem registro no sistema)"); });
+  $("btnFecharLocal").addEventListener("click", () => {
+    const ok = fechar("ENTRADA");
+    log(ok ? "info" : "err", "bancada", ok ? "fechar (local)" : "não fechou: obstáculo sob a cancela");
+  });
+  $("duas").addEventListener("change", (e) => { S.duas = e.target.checked; publicarStatus(); });
+  $("tempo").addEventListener("change", (e) => { S.tempoAberta = Math.max(2, Math.min(30, parseFloat(e.target.value) || 5)); });
+  document.querySelectorAll("input[name=falha]").forEach((r) => r.addEventListener("change", (e) => {
+    S.falha = e.target.value;
+    log(S.falha === "nenhuma" ? "info" : "err", "modo", S.falha === "nenhuma" ? "funcionando normalmente" : `defeito simulado: ${S.falha}`);
+  }));
+  window.addEventListener("beforeunload", () => desconectar(false));
+
+  try {
+    const salvo = JSON.parse(localStorage.getItem("cp-sim") || "null");
+    if (salvo) { $("host").value = salvo.host || ""; $("porta").value = salvo.porta || 8884; $("usuario").value = salvo.usuario || ""; $("base").value = salvo.base || "campuspark/cancela"; }
+  } catch (e) { /* sem storage */ }
+
+  log("info", "pronto", "preencha o broker e clique em Conectar");
+  requestAnimationFrame(quadro);
+})();
+</script>
+</body>
+</html>

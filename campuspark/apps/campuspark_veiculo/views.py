@@ -15,7 +15,9 @@ from core.permissions import administrador_required, operador_login_required
 from .models import TipoVeiculo, Veiculo
 from .serializers import VeiculoSerializer
 from .services import OperacaoVeiculoNegada, VeiculoService
-from .validators import PLACA_REGEX
+from django.core.exceptions import ValidationError
+
+from .validators import PLACA_REGEX, TAG_REGEX, validar_tag_unica
 
 
 class VeiculoViewSet(viewsets.ModelViewSet):
@@ -128,6 +130,11 @@ class EditarVeiculoView(View):
         veiculo.cor = request.POST.get("cor", "").strip()
         veiculo.seguro_ativo = request.POST.get("seguro_ativo") == "on"
         veiculo.autorizado = request.POST.get("autorizado") == "on"
+        # Só mexe na TAG se o campo veio no formulário (um POST antigo sem o campo não a apaga).
+        # Gravada como digitada (a leitura é exata); vazia vira NULL, pois o campo é único.
+        tag_anterior = veiculo.tag_rfid
+        if "tag_rfid" in request.POST:
+            veiculo.tag_rfid = request.POST.get("tag_rfid", "").strip() or None
 
         erros = []
         if not PLACA_REGEX.match(veiculo.placa):
@@ -136,13 +143,21 @@ class EditarVeiculoView(View):
             erros.append("Selecione um tipo de veículo válido.")
         if len(veiculo.fabricante) > 30 or len(veiculo.modelo) > 30 or len(veiculo.cor) > 20:
             erros.append("Fabricante e modelo aceitam até 30 caracteres; cor, até 20.")
+        if veiculo.tag_rfid and veiculo.tag_rfid != tag_anterior:  # TAG já gravada não é revalidada
+            if not TAG_REGEX.match(veiculo.tag_rfid):
+                erros.append("TAG RFID inválida: use até 30 letras, números, hífen ou sublinhado.")
+            else:
+                try:
+                    validar_tag_unica(veiculo.tag_rfid, veiculo_id=veiculo.pk)  # RN03
+                except ValidationError as e:
+                    erros.extend(e.messages)
 
         if not erros:
             try:
                 with transaction.atomic():
                     veiculo.save()
             except IntegrityError:
-                erros.append("Já existe um veículo cadastrado com essa placa.")
+                erros.append("Já existe um veículo cadastrado com essa placa ou TAG.")
             else:
                 messages.success(request, f"Veículo {veiculo.placa} atualizado com sucesso.")
                 return redirect("lista-veiculos")

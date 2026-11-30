@@ -7,6 +7,8 @@
 // ---------- Wi-Fi (qualquer rede com internet: casa, faculdade, roteador do celular) ----------
 #define WIFI_SSID     "nome-da-rede"
 #define WIFI_SENHA    "senha-da-rede"
+// No simulador Wokwi use: WIFI_SSID "Wokwi-GUEST", WIFI_SENHA "" e descomente a linha abaixo
+// #define WIFI_CANAL 6
 
 // ---------- Broker MQTT (HiveMQ Cloud) ----------
 // Host do cluster, ex: "abc123def456.s1.eu.hivemq.cloud" (aba "Overview" do cluster)

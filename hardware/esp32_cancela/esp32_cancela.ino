@@ -211,7 +211,11 @@ void conectarWifi() {
   if (WiFi.status() == WL_CONNECTED) return;
   Serial.printf("[WIFI] conectando em %s", WIFI_SSID);
   WiFi.mode(WIFI_STA);
+#ifdef WIFI_CANAL
+  WiFi.begin(WIFI_SSID, WIFI_SENHA, WIFI_CANAL);  // ex.: Wokwi-GUEST usa o canal 6
+#else
   WiFi.begin(WIFI_SSID, WIFI_SENHA);
+#endif
   unsigned long inicio = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - inicio < 20000) {
     delay(500);

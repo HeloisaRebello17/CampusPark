@@ -28,6 +28,9 @@
         <label for="cor">Cor</label>
         <input type="text" id="cor" name="cor" value="{{ veiculo.cor }}" maxlength="20">
 
+        <label for="tag_rfid">TAG RFID</label>
+        <input type="text" id="tag_rfid" name="tag_rfid" value="{{ veiculo.tag_rfid|default:'' }}" maxlength="30" placeholder="Ex: TAG001 (deixe vazio se ainda não tem)">
+
         <label class="form-checkbox">
             <input type="checkbox" name="seguro_ativo" {% if veiculo.seguro_ativo %}checked{% endif %}>
             Possui seguro ativo
